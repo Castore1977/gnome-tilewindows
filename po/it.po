@@ -1,0 +1,79 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: it\n"
+
+msgid "Swap focused window with main"
+msgstr "Scambia la finestra attiva con la principale"
+
+msgid "Toggle floating"
+msgstr "Finestra flottante / affiancata"
+
+msgid "Pause / resume tiling"
+msgstr "Sospendi / riprendi tiling"
+
+msgid "Focus left"
+msgstr "Focus a sinistra"
+
+msgid "Focus right"
+msgstr "Focus a destra"
+
+msgid "Focus up"
+msgstr "Focus in alto"
+
+msgid "Focus down"
+msgstr "Focus in basso"
+
+msgid "General"
+msgstr "Generale"
+
+msgid "Tiling"
+msgstr "Tiling"
+
+msgid "Tiling enabled"
+msgstr "Tiling attivo"
+
+msgid "Gap between windows (px)"
+msgstr "Spazio tra le finestre (px)"
+
+msgid "Animation duration (ms, 0 = off)"
+msgstr "Durata animazione (ms, 0 = disattivata)"
+
+msgid "Focus border"
+msgstr "Bordo finestra attiva"
+
+msgid "Border width (px, 0 = off)"
+msgstr "Spessore bordo (px, 0 = disattivato)"
+
+msgid "Use system accent color"
+msgstr "Usa il colore di accento di sistema"
+
+msgid "Custom border color"
+msgstr "Colore bordo personalizzato"
+
+msgid "Shortcuts"
+msgstr "Scorciatoie"
+
+msgid "Super+Arrows swap windows while keeping tiling. Ctrl+Alt+Shift+Arrows move windows between workspaces."
+msgstr "Super+Frecce scambia le finestre mantenendo il tiling. Ctrl+Alt+Maiusc+Frecce sposta le finestre tra desktop."
+
+msgid "Disabled"
+msgstr "Disattivata"
+
+msgid "Press the new shortcut. Esc cancels, Backspace disables."
+msgstr "Premi la nuova scorciatoia. Esc annulla, Backspace disattiva."
+
+msgid "Cancel"
+msgstr "Annulla"
+
+msgid "Gestures"
+msgstr "Gesti"
+
+msgid "Invert trackpad workspace swipe"
+msgstr "Inverti swipe su trackpad per cambio desktop"
+
+msgid "Circular workspace switching"
+msgstr "Scorrimento circolare dei desktop"
+
+msgid "Wrap around between first and last workspace (keyboard and trackpad)"
+msgstr "Cicla tra il primo e l'ultimo desktop (tastiera e trackpad)"

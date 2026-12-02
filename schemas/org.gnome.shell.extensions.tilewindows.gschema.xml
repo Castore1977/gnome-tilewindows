@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.tilewindows" path="/org/gnome/shell/extensions/tilewindows/">
+    <key name="tiling-enabled" type="b"><default>true</default></key>
+    <key name="invert-workspace-swipe" type="b"><default>false</default></key>
+    <key name="workspace-wrap-around" type="b"><default>false</default></key>
+    <key name="gap" type="i"><range min="0" max="64"/><default>8</default></key>
+    <key name="border-width" type="i"><range min="0" max="16"/><default>3</default></key>
+    <key name="use-accent-color" type="b"><default>true</default></key>
+    <key name="border-color" type="s"><default>'#3584e4'</default></key>
+    <key name="animation-duration" type="i"><range min="0" max="1000"/><default>150</default></key>
+    <key name="swap-main" type="as"><default><![CDATA[['<Super>Return', '<Super>KP_Enter']]]></default></key>
+    <key name="toggle-float" type="as"><default><![CDATA[['<Super><Shift>f']]]></default></key>
+    <key name="toggle-tiling" type="as"><default><![CDATA[['<Super><Shift>t']]]></default></key>
+    <key name="focus-left" type="as"><default><![CDATA[['<Super><Alt>Left']]]></default></key>
+    <key name="focus-right" type="as"><default><![CDATA[['<Super><Alt>Right']]]></default></key>
+    <key name="focus-up" type="as"><default><![CDATA[['<Super><Alt>Up']]]></default></key>
+    <key name="focus-down" type="as"><default><![CDATA[['<Super><Alt>Down']]]></default></key>
+    <key name="saved-state" type="s"><default>''</default></key>
+  </schema>
+</schemalist>

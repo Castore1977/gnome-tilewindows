@@ -1,0 +1,23 @@
+# Compiled extension artifacts (built automatically in GitHub Releases)
+*.mo
+locale/
+schemas/gschemas.compiled
+*.zip
+*.tar.gz
+*.pdf
+dist/
+build/
+
+# Debug / Node / Editor / Internal workflow files
+error/
+node_modules/
+.vscode/
+.idea/
+.DS_Store
+.agent
+.agents/
+.orchestrator/
+dashboard.html
+orchestrator.py
+.env
+.env.*

@@ -1,0 +1,967 @@
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+const MAX_TILES = 3;
+const KEYS = ['swap-main', 'toggle-float', 'toggle-tiling',
+    'focus-left', 'focus-right', 'focus-up', 'focus-down'];
+const BUILTIN_MOVES = [
+    ['toggle-tiled-left', 'left'],
+    ['toggle-tiled-right', 'right'],
+    ['maximize', 'up'],
+    ['unmaximize', 'down'],
+];
+const FLOAT_TYPES = [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG,
+    Meta.WindowType.MODAL_DIALOG, Meta.WindowType.UTILITY];
+const MINSIZE_CHECK_MS = 150;
+const WORKAREA_DEBOUNCE_MS = 150;
+const SAVE_DEBOUNCE_MS = 300;
+const VERIFY_TRIES = 6;
+const MIN_STACK_HEIGHT = 150;
+const DEBUG = GLib.getenv('TILEWINDOWS_DEBUG') === '1';
+
+function sameRect(a, b) {
+    return Math.abs(a.x - b.x) <= 1 && Math.abs(a.y - b.y) <= 1 &&
+        Math.abs(a.width - b.width) <= 2 && Math.abs(a.height - b.height) <= 2;
+}
+
+// n = 1: full; n = 2: 2/3 | 1/3; n = 3: 2/3 | (1/3 top, 1/3 bottom)
+function layout(a, n, g, minH = null) {
+    const x = a.x + g, y = a.y + g, w = a.width - 2 * g, h = a.height - 2 * g;
+    if (n === 1)
+        return [{x, y, width: w, height: h}];
+    const mw = Math.round((w - g) * 2 / 3);
+    const sx = x + mw + g, sw = w - mw - g;
+    const rects = [{x, y, width: mw, height: h}];
+    if (n === 2) {
+        rects.push({x: sx, y, width: sw, height: h});
+    } else {
+        let h1 = Math.round((h - g) / 2);
+        let h2 = h - h1 - g;
+        if (minH) {
+            const [m1, m2] = minH;
+            if (m1 > h1 && h - m1 - g >= MIN_STACK_HEIGHT) {
+                h1 = m1;
+                h2 = h - h1 - g;
+            } else if (m2 > h2 && h - m2 - g >= MIN_STACK_HEIGHT) {
+                h2 = m2;
+                h1 = h - h2 - g;
+            }
+        }
+        rects.push({x: sx, y, width: sw, height: h1},
+            {x: sx, y: y + h1 + g, width: sw, height: h2});
+    }
+    return rects;
+}
+
+export class Tiler {
+    constructor(settings) {
+        this._settings = settings;
+        this._lists = new Map();      // Meta.Workspace -> Meta.Window[]
+        this._floating = new Set();
+        this._winIds = new Map();     // Meta.Window -> signal ids
+        this._clones = new Map();     // Meta.Window -> Clutter.Clone
+        this._targets = new Map();    // Meta.Window -> target rect
+        this._minH = new Map();       // Meta.Window -> observed min height
+        this._verifyIds = new Map();  // Meta.Workspace -> source id
+        this._sources = new Set();
+        this._saveId = 0;
+        this._workareaId = 0;
+        this._workareaSig = this._getWorkareaSig();
+        this._swipeHooks = [];
+        this._origGetNeighbor = null;
+        this._origPrepareSwitch = null;
+        this._moving = false;
+        this._placing = false;
+        this._focus = null;
+        this._focusIds = [];
+
+        this._border = new St.Widget({reactive: false, visible: false});
+        global.window_group.add_child(this._border);
+        this._updateBorderStyle();
+
+        this._settingsId = settings.connect('changed', (s, key) => this._onSetting(key));
+        this._accentId = St.Settings.get().connect('notify::accent-color',
+            () => this._updateBorderStyle());
+        this._overviewIds = [
+            Main.overview.connect('showing', () => this._border.hide()),
+            Main.overview.connect('hiding', () => this._syncBorder()),
+        ];
+        const d = global.display;
+        this._displayIds = [
+            d.connect('notify::focus-window', () => this._updateFocus()),
+            d.connect('restacked', () => this._syncBorder()),
+            d.connect('workareas-changed', () => {
+                this._workareaId = this._clearTimeout(this._workareaId);
+                this._workareaId = this._timeout(WORKAREA_DEBOUNCE_MS, () => {
+                    this._workareaId = 0;
+                    const sig = this._getWorkareaSig();
+                    if (sig !== this._workareaSig) {
+                        this._workareaSig = sig;
+                        this._minH.clear();
+                    }
+                    this._retileAll(false);
+                });
+            }),
+            d.connect('grab-op-end', (_d, w, op) => this._onGrabOpEnd(w, op)),
+        ];
+        this._mapId = global.window_manager.connect('map',
+            (_wm, actor) => this._onReady(actor.meta_window));
+
+        for (const k of KEYS) {
+            Main.wm.addKeybinding(k, settings, Meta.KeyBindingFlags.NONE,
+                Shell.ActionMode.NORMAL, () => this._onKey(k));
+        }
+        this._setBuiltinOverrides(this._enabled);
+        this._hookSwipeGesture(Main.wm._workspaceAnimation?._swipeTracker);
+        this._hookSwipeGesture(Main.overview._overview?.controls?._workspacesDisplay?._swipeTracker);
+        this._setWorkspaceWrapAround(this._settings.get_boolean('workspace-wrap-around'));
+
+        for (const w of this._allWindows())
+            this._track(w);
+        this._rebuild();
+        this._updateFocus();
+    }
+
+    destroy() {
+        this._setWorkspaceWrapAround(false);
+        this._unhookSwipeGestures();
+        this._setBuiltinOverrides(false);
+        for (const k of KEYS)
+            Main.wm.removeKeybinding(k);
+        this._settings.disconnect(this._settingsId);
+        St.Settings.get().disconnect(this._accentId);
+        for (const id of this._overviewIds)
+            Main.overview.disconnect(id);
+        for (const id of this._displayIds)
+            global.display.disconnect(id);
+        global.window_manager.disconnect(this._mapId);
+        for (const [w, ids] of this._winIds)
+            ids.forEach(id => w.disconnect(id));
+        for (const w of [...this._clones.keys()])
+            this._endAnimation(w);
+        this._saveId = this._clearTimeout(this._saveId);
+        this._workareaId = this._clearTimeout(this._workareaId);
+        for (const id of this._sources)
+            GLib.source_remove(id);
+        this._sources.clear();
+        this._saveState();
+        this._unfocus();
+        this._border.destroy();
+        this._border = null;
+        this._lists.clear();
+        this._winIds.clear();
+        this._floating.clear();
+        this._targets.clear();
+        this._minH.clear();
+        this._verifyIds.clear();
+        this._settings = null;
+    }
+
+    get _enabled() {
+        return this._settings.get_boolean('tiling-enabled');
+    }
+
+    _allWindows() {
+        return global.display.list_all_windows()
+            .sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence());
+    }
+
+    _timeout(ms, fn) {
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            this._sources.delete(id);
+            fn();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._sources.add(id);
+        return id;
+    }
+
+    _clearTimeout(id) {
+        if (id && this._sources.delete(id))
+            GLib.source_remove(id);
+        return 0;
+    }
+
+    _cancelVerify(ws) {
+        const id = this._verifyIds.get(ws);
+        if (!id)
+            return;
+        this._verifyIds.delete(ws);
+        this._clearTimeout(id);
+    }
+
+    _getWorkareaSig() {
+        const ws = global.workspace_manager.get_active_workspace();
+        if (!ws)
+            return '';
+        const n = global.display.get_n_monitors();
+        const parts = [];
+        for (let i = 0; i < n; i++) {
+            const a = ws.get_work_area_for_monitor(i);
+            parts.push(`${a.x},${a.y},${a.width}x${a.height}`);
+        }
+        return parts.join(';');
+    }
+
+    _loadState() {
+        const raw = this._settings.get_string('saved-state');
+        if (!raw)
+            return null;
+        let parsed = null;
+        try {
+            parsed = JSON.parse(raw);
+        } catch (e) {
+            console.debug(`TileWindows: invalid saved-state JSON: ${e.message}`);
+            return null;
+        }
+        return parsed && typeof parsed === 'object' ? parsed : null;
+    }
+
+    _saveState(force = false) {
+        this._saveId = this._clearTimeout(this._saveId);
+        if (!this._settings || (!this._enabled && !force))
+            return;
+        const state = {
+            lists: [...this._lists].map(([ws, list]) => [ws.index(), list.map(w => w.get_id())]),
+            floating: [...this._floating].map(w => w.get_id()),
+            minH: [...this._minH].map(([w, h]) => [w.get_id(), h]),
+        };
+        this._settings.set_string('saved-state', JSON.stringify(state));
+    }
+
+    _scheduleSave() {
+        this._saveId = this._clearTimeout(this._saveId);
+        if (!this._settings || !this._enabled)
+            return;
+        this._saveId = this._timeout(SAVE_DEBOUNCE_MS, () => {
+            this._saveId = 0;
+            this._saveState();
+        });
+    }
+
+    // ---------- window bookkeeping ----------
+
+    _onReady(w) {
+        if (DEBUG)
+            printerr(`[TileWindows:ready] title="${w.get_title()}" type=${w.get_window_type()} or=${w.is_override_redirect()} trans=${!!w.get_transient_for()} skip=${w.is_skip_taskbar()} allws=${w.is_on_all_workspaces()} resize=${w.allows_resize()} max=${w.is_maximized()} rect=${w.get_frame_rect().width}x${w.get_frame_rect().height}`);
+        if (this._winIds.has(w) || !w.get_compositor_private())
+            return;
+        this._track(w);
+        if (this._enabled) {
+            if (this._isTileable(w))
+                this._insert(w, w.get_workspace(), {activate: true});
+            else if (FLOAT_TYPES.includes(w.get_window_type()))
+                this._center(w);
+        }
+        if (global.display.focus_window === w)
+            this._updateFocus();
+    }
+
+    _track(w) {
+        if (w.is_override_redirect() || !FLOAT_TYPES.includes(w.get_window_type()))
+            return;
+        this._winIds.set(w, [
+            w.connect('unmanaging', () => this._untrack(w)),
+            w.connect('workspace-changed', () => this._onWorkspaceChanged(w)),
+            w.connect('notify::minimized', () => this._onMinimized(w)),
+            w.connect('notify::fullscreen', () => {
+                this._retile(w.get_workspace());
+                this._syncBorder();
+            }),
+            w.connect('notify::maximized-horizontally', () => {
+                if (!this._placing && !w.is_maximized())
+                    this._retile(w.get_workspace());
+            }),
+            w.connect('notify::maximized-vertically', () => {
+                if (!this._placing && !w.is_maximized())
+                    this._retile(w.get_workspace());
+            }),
+            w.connect('size-changed', () => this._onSizeChanged(w)),
+        ]);
+    }
+
+    _untrack(w) {
+        this._winIds.get(w)?.forEach(id => w.disconnect(id));
+        this._winIds.delete(w);
+        this._floating.delete(w);
+        this._targets.delete(w);
+        this._minH.delete(w);
+        this._endAnimation(w);
+        if (this._focus === w)
+            this._unfocus();
+        const ws = this._removeFromLists(w);
+        this._retile(ws);
+        this._scheduleSave();
+    }
+
+    _isTileable(w) {
+        return w.get_window_type() === Meta.WindowType.NORMAL &&
+            !w.is_override_redirect() &&
+            !w.get_transient_for() &&
+            !w.is_skip_taskbar() &&
+            !w.is_on_all_workspaces() &&
+            (w.allows_resize() || w.is_maximized()) &&
+            !this._floating.has(w);
+    }
+
+    _list(ws) {
+        let list = this._lists.get(ws);
+        if (!list) {
+            list = [];
+            this._lists.set(ws, list);
+        }
+        return list;
+    }
+
+    _visible(list) {
+        return list.filter(w => !w.minimized);
+    }
+
+    _removeFromLists(w) {
+        this._targets.delete(w);
+        for (const [ws, list] of this._lists) {
+            const i = list.indexOf(w);
+            if (i < 0)
+                continue;
+            list.splice(i, 1);
+            if (!list.length) {
+                this._cancelVerify(ws);
+                this._lists.delete(ws);
+            }
+            return ws;
+        }
+        return null;
+    }
+
+    // moved = true: window arrived from another workspace -> becomes main,
+    // the last tile overflows. Otherwise a full workspace sends w itself away.
+    _insert(w, ws, {activate = false, moved = false} = {}) {
+        if (!ws)
+            return;
+        const list = this._list(ws);
+        if (list.includes(w))
+            return;
+        if (w.is_maximized())
+            w.unmaximize();
+        if (this._visible(list).length < MAX_TILES) {
+            list.push(w);
+            this._retile(ws);
+        } else if (moved) {
+            list.unshift(w);
+            const last = this._visible(list).pop();
+            this._overflow(last, false);
+            this._retile(ws);
+        } else {
+            this._overflow(w, activate);
+        }
+    }
+
+    _emptyWorkspace(exclude) {
+        const wm = global.workspace_manager;
+        const last = wm.get_workspace_by_index(wm.get_n_workspaces() - 1);
+        const empty = last !== exclude && !this._lists.get(last)?.length &&
+            last.list_windows().every(x => x.is_on_all_workspaces());
+        return empty ? last : wm.append_new_workspace(false, global.get_current_time());
+    }
+
+    _overflow(w, activate, target = null) {
+        const from = w.get_workspace();
+        target ??= this._emptyWorkspace(from);
+        this._removeFromLists(w);
+        this._moving = true;
+        w.change_workspace(target);
+        this._moving = false;
+        this._list(target).push(w);
+        this._retile(target);
+        if (activate)
+            target.activate_with_focus(w, global.get_current_time());
+        return target;
+    }
+
+    _onWorkspaceChanged(w) {
+        if (this._moving || !this._enabled ||
+            this._lists.get(w.get_workspace())?.includes(w))
+            return;
+        const old = this._removeFromLists(w);
+        this._retile(old);
+        if (this._isTileable(w))
+            this._insert(w, w.get_workspace(), {moved: true});
+        this._scheduleSave();
+    }
+
+    _onMinimized(w) {
+        const ws = w.get_workspace();
+        const list = this._lists.get(ws);
+        if (!list?.includes(w))
+            return;
+        if (!w.minimized && this._visible(list).length > MAX_TILES)
+            this._overflow(w, true);
+        this._retile(ws);
+        this._scheduleSave();
+    }
+
+    _rebuild() {
+        this._lists.clear();
+        if (!this._enabled)
+            return;
+        const saved = this._loadState();
+        const tracked = this._allWindows().filter(w => this._winIds.has(w));
+        const byId = new Map(tracked.map(w => [w.get_id(), w]));
+
+        if (Array.isArray(saved?.floating)) {
+            for (const id of saved.floating) {
+                const w = byId.get(id);
+                if (w)
+                    this._floating.add(w);
+            }
+        }
+        if (Array.isArray(saved?.minH)) {
+            for (const entry of saved.minH) {
+                if (!Array.isArray(entry) || entry.length < 2)
+                    continue;
+                const [id, h] = entry;
+                const w = byId.get(id);
+                if (w && typeof h === 'number' && Number.isFinite(h) && h > 0)
+                    this._minH.set(w, h);
+            }
+        }
+
+        const savedLists = new Map();
+        if (Array.isArray(saved?.lists)) {
+            for (const entry of saved.lists) {
+                if (!Array.isArray(entry) || entry.length < 2 || !Array.isArray(entry[1]))
+                    continue;
+                savedLists.set(entry[0], entry[1]);
+            }
+        }
+
+        const byWs = new Map();
+        for (const w of tracked) {
+            if (!this._isTileable(w))
+                continue;
+            const ws = w.get_workspace();
+            if (!ws)
+                continue;
+            let arr = byWs.get(ws);
+            if (!arr) {
+                arr = [];
+                byWs.set(ws, arr);
+            }
+            arr.push(w);
+        }
+
+        let spill = null;
+        for (const [ws, windows] of [...byWs.entries()].sort(([a], [b]) => a.index() - b.index())) {
+            const wsSet = new Set(windows);
+            const ordered = [];
+            const seen = new Set();
+            for (const id of savedLists.get(ws.index()) ?? []) {
+                const w = byId.get(id);
+                if (w && wsSet.has(w) && !seen.has(w)) {
+                    ordered.push(w);
+                    seen.add(w);
+                }
+            }
+            for (const w of windows) {
+                if (!seen.has(w))
+                    ordered.push(w);
+            }
+            for (const w of ordered) {
+                const list = this._list(ws);
+                if (this._visible(list).length < MAX_TILES || w.minimized) {
+                    list.push(w);
+                    continue;
+                }
+                if (spill && this._visible(this._list(spill)).length >= MAX_TILES)
+                    spill = null;
+                spill = this._overflow(w, false, spill);
+            }
+        }
+        this._retileAll(false);
+    }
+
+    // ---------- layout ----------
+
+    _retileAll(animate = true) {
+        for (const ws of this._lists.keys())
+            this._retile(ws, animate);
+    }
+
+    _computeLayout(ws, list) {
+        const area = ws.get_work_area_for_monitor(list[0].get_monitor());
+        const g = this._settings.get_int('gap');
+        const minH = list.length === 3
+            ? [this._minH.get(list[1]) ?? 0, this._minH.get(list[2]) ?? 0]
+            : null;
+        return {rects: layout(area, list.length, g, minH), availStackH: area.height - 3 * g};
+    }
+
+    _retile(ws, animate = true) {
+        if (!ws || !this._enabled)
+            return;
+        this._cancelVerify(ws);
+        const list = this._visible(this._lists.get(ws) ?? [])
+            .filter(w => !w.is_fullscreen());
+        if (!list.length)
+            return;
+        const {rects, availStackH} = this._computeLayout(ws, list);
+        list.forEach((w, i) => {
+            this._targets.set(w, rects[i]);
+            this._place(w, rects[i], animate);
+        });
+        this._verify(ws, list, rects, availStackH, VERIFY_TRIES);
+        this._scheduleSave();
+        this._debugDump('retile');
+    }
+
+    _onSizeChanged(w) {
+        if (this._placing || !this._enabled || this._floating.has(w) ||
+            w.minimized || w.is_fullscreen() || w.is_maximized() ||
+            (global.display.get_grab_op ? global.display.get_grab_op() !== Meta.GrabOp.NONE : false))
+            return;
+        const ws = w.get_workspace();
+        if (!ws || this._verifyIds.has(ws))
+            return;
+        const target = this._targets.get(w);
+        if (!target)
+            return;
+        if (sameRect(w.get_frame_rect(), target))
+            return;
+        const list = this._visible(this._lists.get(ws) ?? []).filter(x => !x.is_fullscreen());
+        if (!list.includes(w))
+            return;
+        const {rects, availStackH} = this._computeLayout(ws, list);
+        const idx = list.indexOf(w);
+        this._place(w, rects[idx], false);
+        this._verify(ws, list, rects, availStackH, 2);
+    }
+
+    // Clients may ignore the first configure (e.g. while mapping) or resize
+    // themselves later: re-apply until it sticks, adapt right-column split if
+    // one window has a taller min-height, or float windows that cannot fit.
+    _verify(ws, list, rects, availStackH, tries) {
+        this._cancelVerify(ws);
+        const id = this._timeout(MINSIZE_CHECK_MS, () => {
+            this._verifyIds.delete(ws);
+            const bad = list.filter((w, i) => this._winIds.has(w) &&
+                this._lists.get(ws)?.includes(w) && !w.minimized &&
+                !w.is_fullscreen() && !sameRect(w.get_frame_rect(), rects[i]));
+            if (!bad.length)
+                return;
+            if (tries > 1) {
+                bad.forEach(w => this._place(w, rects[list.indexOf(w)], false));
+                this._verify(ws, list, rects, availStackH, tries - 1);
+                return;
+            }
+            let changed = false;
+            for (const w of bad) {
+                const i = list.indexOf(w);
+                const f = w.get_frame_rect(), r = rects[i];
+                const other = list[i === 1 ? 2 : 1];
+                if (list.length === 3 && i >= 1 && f.width <= r.width + 2 &&
+                    !this._minH.has(w) && !this._minH.has(other) &&
+                    availStackH - f.height >= MIN_STACK_HEIGHT) {
+                    this._minH.set(w, f.height);
+                    changed = true;
+                    break;
+                }
+                if (f.width > r.width + 2 || f.height > r.height + 2) {
+                    this._floating.add(w);
+                    this._minH.delete(w);
+                    this._removeFromLists(w);
+                    this._center(w);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                this._retile(ws, false);
+                this._scheduleSave();
+            }
+        });
+        this._verifyIds.set(ws, id);
+    }
+
+    _place(w, r, animate) {
+        const wasMaximized = w.is_maximized();
+        if (wasMaximized)
+            w.unmaximize();
+        const old = w.get_frame_rect();
+        if (!wasMaximized && sameRect(old, r))
+            return;
+        const actor = w.get_compositor_private();
+        const dur = this._settings.get_int('animation-duration');
+        if (!wasMaximized && animate && dur > 0 && actor?.visible && !Main.overview.visible &&
+            w.get_workspace() === global.workspace_manager.get_active_workspace() &&
+            old.width > 0 && old.height > 0)
+            this._animate(w, actor, old, r, dur);
+        this._placing = true;
+        try {
+            w.move_resize_frame(true, r.x, r.y, r.width, r.height);
+        } finally {
+            this._placing = false;
+        }
+    }
+
+    // A clone of the old buffer is stretched to the new geometry while
+    // the real actor stays hidden and resizes underneath.
+    _animate(w, actor, old, r, dur) {
+        this._endAnimation(w);
+        const dx = actor.x - old.x, dy = actor.y - old.y;
+        const dw = actor.width - old.width, dh = actor.height - old.height;
+        const clone = new Clutter.Clone({
+            source: actor, x: actor.x, y: actor.y,
+            width: actor.width, height: actor.height,
+        });
+        global.window_group.insert_child_above(clone, actor);
+        actor.opacity = 0;
+        this._clones.set(w, clone);
+        if (this._focus === w)
+            this._border.hide();
+        clone.ease({
+            x: r.x + dx, y: r.y + dy,
+            width: r.width + dw, height: r.height + dh,
+            duration: dur,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onStopped: () => this._endAnimation(w),
+        });
+    }
+
+    _endAnimation(w) {
+        const clone = this._clones.get(w);
+        if (!clone)
+            return;
+        this._clones.delete(w);
+        const actor = w.get_compositor_private();
+        if (actor)
+            actor.opacity = 255;
+        clone.destroy();
+        if (this._focus === w)
+            this._syncBorder();
+    }
+
+    _center(w) {
+        const a = w.get_work_area_current_monitor();
+        const f = w.get_frame_rect();
+        w.move_frame(true, a.x + Math.round((a.width - f.width) / 2),
+            a.y + Math.round((a.height - f.height) / 2));
+    }
+
+    // ---------- focus border ----------
+
+    _updateBorderStyle() {
+        const b = this._settings.get_int('border-width');
+        const color = this._settings.get_boolean('use-accent-color')
+            ? '-st-accent-color' : this._settings.get_string('border-color');
+        this._border.set_style(
+            `background-color: transparent; border: ${b}px solid ${color}; border-radius: ${b + 10}px;`
+        );
+        this._syncBorder();
+    }
+
+    _unfocus() {
+        if (this._focus)
+            this._focusIds.forEach(id => this._focus.disconnect(id));
+        this._focus = null;
+        this._focusIds = [];
+        this._border?.hide();
+    }
+
+    _updateFocus() {
+        this._unfocus();
+        const w = global.display.focus_window;
+        if (!w || !this._winIds.has(w))
+            return;
+        this._focus = w;
+        this._focusIds = [
+            w.connect('position-changed', () => this._syncBorder()),
+            w.connect('size-changed', () => this._syncBorder()),
+        ];
+        this._syncBorder();
+    }
+
+    _syncBorder() {
+        const w = this._focus;
+        const b = this._settings?.get_int('border-width') ?? 0;
+        const actor = w?.get_compositor_private();
+        if (!actor || b === 0 || w.minimized || w.is_fullscreen() ||
+            this._clones.has(w) || Main.overview.visible) {
+            if (DEBUG)
+                printerr(`[TileWindows:border-hide] focus=${w?.get_title()} actor=${!!actor} b=${b} clone=${this._clones.has(w)} ov=${Main.overview.visible}`);
+            this._border?.hide();
+            return;
+        }
+        const f = w.get_frame_rect();
+        this._border.set_position(f.x - b, f.y - b);
+        this._border.set_size(f.width + 2 * b, f.height + 2 * b);
+        global.window_group.set_child_above_sibling(this._border, actor);
+        this._border.show();
+        if (DEBUG)
+            printerr(`[TileWindows:border-show] focus=${w.get_title()} pos=${f.x - b},${f.y - b} size=${f.width + 2 * b}x${f.height + 2 * b}`);
+    }
+
+    // ---------- settings & keys ----------
+
+    _onSetting(key) {
+        if (key === 'tiling-enabled') {
+            if (!this._enabled && this._saveId)
+                this._saveState(true);
+            this._setBuiltinOverrides(this._enabled);
+            this._hookSwipeGesture(Main.wm._workspaceAnimation?._swipeTracker);
+            this._hookSwipeGesture(Main.overview._overview?.controls?._workspacesDisplay?._swipeTracker);
+            this._rebuild();
+        } else if (key === 'gap') {
+            this._minH.clear();
+            this._retileAll();
+        } else if (key === 'border-width' || key === 'border-color' || key === 'use-accent-color')
+            this._updateBorderStyle();
+        else if (key === 'workspace-wrap-around')
+            this._setWorkspaceWrapAround(this._settings.get_boolean('workspace-wrap-around'));
+    }
+
+    _setBuiltinOverrides(enable) {
+        for (const [name, dir] of BUILTIN_MOVES) {
+            Meta.keybindings_set_custom_handler(name, enable
+                ? (_d, window) => {
+                    const w = window ?? global.display.focus_window;
+                    if (w && this._enabled)
+                        this._swapDirection(w, dir);
+                }
+                : null);
+        }
+    }
+
+    _hookSwipeGesture(tracker) {
+        const gesture = tracker?._touchpadGesture;
+        if (!gesture)
+            return;
+        const origEmit = gesture.emit;
+        const tiler = this;
+        gesture.emit = function (signal, ...args) {
+            if (signal === 'update' && args.length >= 2 &&
+                tiler._settings?.get_boolean('invert-workspace-swipe'))
+                args[1] = -args[1];
+            return origEmit.call(this, signal, ...args);
+        };
+        this._swipeHooks.push([gesture, origEmit]);
+    }
+
+    _unhookSwipeGestures() {
+        for (const [gesture, origEmit] of this._swipeHooks)
+            gesture.emit = origEmit;
+        this._swipeHooks = [];
+    }
+
+    _setWorkspaceWrapAround(enable) {
+        if (enable) {
+            if (!this._origGetNeighbor) {
+                const orig = Meta.Workspace.prototype.get_neighbor;
+                this._origGetNeighbor = orig;
+                Meta.Workspace.prototype.get_neighbor = function (dir) {
+                    const wm = global.workspace_manager;
+                    const n = wm.n_workspaces;
+                    if (n <= 1)
+                        return orig.call(this, dir);
+                    const idx = this.index();
+                    if (dir === Meta.MotionDirection.UP || dir === Meta.MotionDirection.LEFT)
+                        return wm.get_workspace_by_index(idx > 0 ? idx - 1 : n - 1);
+                    if (dir === Meta.MotionDirection.DOWN || dir === Meta.MotionDirection.RIGHT)
+                        return wm.get_workspace_by_index(idx < n - 1 ? idx + 1 : 0);
+                    return orig.call(this, dir);
+                };
+            }
+            const anim = Main.wm._workspaceAnimation;
+            if (anim && !this._origPrepareSwitch) {
+                const origPrepare = anim._prepareWorkspaceSwitch;
+                this._origPrepareSwitch = origPrepare;
+                anim._prepareWorkspaceSwitch = function (workspaceIndices) {
+                    let wrappedTwo = false;
+                    if (!workspaceIndices) {
+                        const wm = global.workspace_manager;
+                        const n = wm.get_n_workspaces();
+                        if (n >= 2) {
+                            const active = wm.get_active_workspace_index();
+                            if (active === 0) {
+                                workspaceIndices = [n - 1, 0, 1];
+                                wrappedTwo = n === 2;
+                            } else if (active === n - 1) {
+                                workspaceIndices = [n - 2, n - 1, 0];
+                                wrappedTwo = n === 2;
+                            }
+                        }
+                    }
+                    origPrepare.call(this, workspaceIndices);
+                    if (wrappedTwo && this._switchData?.monitors) {
+                        for (const group of this._switchData.monitors) {
+                            group.getWorkspaceProgress = function (ws) {
+                                const cur = this.progress;
+                                let best = 0;
+                                let bestDist = Infinity;
+                                for (const g of this._workspaceGroups) {
+                                    if (g.workspace.index() === ws.index()) {
+                                        const p = this._getWorkspaceGroupProgress(g);
+                                        const d = Math.abs(p - cur);
+                                        if (d < bestDist) {
+                                            bestDist = d;
+                                            best = p;
+                                        }
+                                    }
+                                }
+                                return best;
+                            };
+                        }
+                    }
+                };
+            }
+        } else {
+            if (this._origGetNeighbor) {
+                Meta.Workspace.prototype.get_neighbor = this._origGetNeighbor;
+                this._origGetNeighbor = null;
+            }
+            const anim = Main.wm._workspaceAnimation;
+            if (anim && this._origPrepareSwitch) {
+                anim._prepareWorkspaceSwitch = this._origPrepareSwitch;
+                this._origPrepareSwitch = null;
+            }
+        }
+    }
+
+    _onKey(key) {
+        if (key === 'toggle-tiling') {
+            this._settings.set_boolean('tiling-enabled', !this._enabled);
+            return;
+        }
+        const w = global.display.focus_window;
+        if (!w || !this._enabled)
+            return;
+        if (key === 'swap-main')
+            this._swapMain(w);
+        else if (key === 'toggle-float')
+            this._toggleFloat(w);
+        else
+            this._focusDirection(w, key.slice(6));
+    }
+
+    _swapMain(w) {
+        const ws = w.get_workspace();
+        const list = this._lists.get(ws);
+        const i = list?.indexOf(w) ?? -1;
+        if (i < 0)
+            return;
+        let j = 0;
+        if (i === 0) {
+            const other = global.display.get_tab_list(Meta.TabList.NORMAL, ws)
+                .find(x => x !== w && list.includes(x) && !x.minimized);
+            if (!other)
+                return;
+            j = list.indexOf(other);
+        }
+        [list[i], list[j]] = [list[j], list[i]];
+        this._retile(ws);
+        this._scheduleSave();
+    }
+
+    _toggleFloat(w) {
+        if (this._floating.delete(w)) {
+            if (this._isTileable(w))
+                this._insert(w, w.get_workspace(), {activate: true});
+            this._scheduleSave();
+            return;
+        }
+        if (!this._isTileable(w))
+            return;
+        this._floating.add(w);
+        const ws = this._removeFromLists(w);
+        this._center(w);
+        this._retile(ws);
+        this._scheduleSave();
+    }
+
+    _neighbor(w, dir) {
+        const f = w.get_frame_rect();
+        const cx = f.x + f.width / 2, cy = f.y + f.height / 2;
+        let best = null, bestScore = Infinity;
+        for (const o of w.get_workspace().list_windows()) {
+            if (o === w || o.minimized || !this._winIds.has(o))
+                continue;
+            const r = o.get_frame_rect();
+            const dx = r.x + r.width / 2 - cx, dy = r.y + r.height / 2 - cy;
+            const [main, side] = dir === 'left' ? [-dx, dy] : dir === 'right' ? [dx, dy]
+                : dir === 'up' ? [-dy, dx] : [dy, dx];
+            if (main <= 0)
+                continue;
+            const score = main + 2 * Math.abs(side);
+            if (score < bestScore) {
+                best = o;
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    _focusDirection(w, dir) {
+        this._neighbor(w, dir)?.activate(global.get_current_time());
+    }
+
+    _swapDirection(w, dir) {
+        const ws = w.get_workspace();
+        const list = this._lists.get(ws);
+        const i = list?.indexOf(w) ?? -1;
+        if (i < 0)
+            return;
+        const other = this._neighbor(w, dir);
+        const j = other ? list.indexOf(other) : -1;
+        if (j < 0)
+            return;
+        [list[i], list[j]] = [list[j], list[i]];
+        this._retile(ws);
+        this._scheduleSave();
+    }
+
+    _onGrabOpEnd(w, op) {
+        const ws = w?.get_workspace();
+        if (!w || !ws || !this._enabled)
+            return;
+        const isMove = op === Meta.GrabOp.MOVING ||
+            op === Meta.GrabOp.MOVING_UNCONSTRAINED ||
+            op === Meta.GrabOp.KEYBOARD_MOVING;
+        const list = this._lists.get(ws);
+        const i = list?.indexOf(w) ?? -1;
+        if (isMove && i >= 0) {
+            const [px, py] = global.get_pointer();
+            const f = w.get_frame_rect();
+            const cx = f.x + f.width / 2, cy = f.y + f.height / 2;
+            const contains = (r, x, y) =>
+                x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+            const candidates = list.filter(o => o !== w && !o.minimized && !o.is_fullscreen());
+            const target = (op !== Meta.GrabOp.KEYBOARD_MOVING
+                ? candidates.find(o => contains(this._targets.get(o) ?? o.get_frame_rect(), px, py))
+                : null) ??
+                candidates.find(o => contains(this._targets.get(o) ?? o.get_frame_rect(), cx, cy));
+            if (target) {
+                const j = list.indexOf(target);
+                [list[i], list[j]] = [list[j], list[i]];
+                this._scheduleSave();
+            }
+        }
+        this._retile(ws);
+    }
+
+    _debugDump(tag) {
+        if (!DEBUG)
+            return;
+        const rows = [];
+        for (const [ws, list] of this._lists) {
+            const idx = ws.index();
+            for (const w of list) {
+                const f = w.get_frame_rect();
+                rows.push(`ws${idx}:"${w.get_title()}"(${f.x},${f.y},${f.width}x${f.height},max=${w.is_maximized()})`);
+            }
+        }
+        const b = this._border;
+        printerr(`[TileWindows:${tag}] ${rows.join(' | ')} || border(vis=${b?.visible},pos=${b?.x},${b?.y},size=${b?.width}x${b?.height})`);
+    }
+}

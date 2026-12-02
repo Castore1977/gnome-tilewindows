@@ -1,0 +1,10 @@
+{
+  "uuid": "tilewindows@enricob",
+  "name": "TileWindows",
+  "description": "Lightweight master/stack tiling: 2/3 main area, right third split in two, 4th window opens on a new workspace.",
+  "shell-version": ["50", "51"],
+  "settings-schema": "org.gnome.shell.extensions.tilewindows",
+  "gettext-domain": "tilewindows",
+  "url": "https://github.com/Castore1977/gnome-tilewindows",
+  "version-name": "1.0"
+}
