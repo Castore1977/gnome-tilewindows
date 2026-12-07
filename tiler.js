@@ -21,6 +21,7 @@ const WORKAREA_DEBOUNCE_MS = 150;
 const SAVE_DEBOUNCE_MS = 300;
 const VERIFY_TRIES = 6;
 const MIN_STACK_HEIGHT = 150;
+const MIN_COL_WIDTH = 400;
 const MIN_WINDOW_DIM = 10;
 const IGNORED_APPS = new Set([
     'io.github.bugaevc.wl-clipboard',
@@ -36,12 +37,23 @@ function sameRect(a, b) {
 }
 
 // n = 1: full; n = 2: 2/3 | 1/3 (or 50/50); n = 3: main | (right top, right bottom)
-function layout(a, n, g, minH = null, equalSplit = false) {
+function layout(a, n, g, minH = null, equalSplit = false, minW = null) {
     const x = a.x + g, y = a.y + g, w = a.width - 2 * g, h = a.height - 2 * g;
     if (n === 1)
         return [{x, y, width: w, height: h}];
-    const mw = Math.round((w - g) * (equalSplit ? 0.5 : 2 / 3));
-    const sx = x + mw + g, sw = w - mw - g;
+    let mw = Math.round((w - g) * (equalSplit ? 0.5 : 2 / 3));
+    let sw = w - mw - g;
+    if (minW) {
+        const [mMain, mSide] = minW;
+        if (mSide > sw && w - mSide - g >= Math.max(MIN_COL_WIDTH, mMain)) {
+            sw = mSide;
+            mw = w - sw - g;
+        } else if (mMain > mw && w - mMain - g >= Math.max(MIN_COL_WIDTH, mSide)) {
+            mw = mMain;
+            sw = w - mw - g;
+        }
+    }
+    const sx = x + mw + g;
     const rects = [{x, y, width: mw, height: h}];
     if (n === 2) {
         rects.push({x: sx, y, width: sw, height: h});
@@ -72,7 +84,9 @@ export class Tiler {
         this._winIds = new Map();     // Meta.Window -> signal ids
         this._clones = new Map();     // Meta.Window -> Clutter.Clone
         this._targets = new Map();    // Meta.Window -> target rect
+        this._origRects = new Map();  // Meta.Window -> initial {width, height} before tiling
         this._minH = new Map();       // Meta.Window -> observed min height
+        this._minW = new Map();       // Meta.Window -> observed min width
         this._verifyIds = new Map();  // Meta.Workspace -> source id
         this._sources = new Set();
         this._saveId = 0;
@@ -113,6 +127,7 @@ export class Tiler {
                     if (sig !== this._workareaSig) {
                         this._workareaSig = sig;
                         this._minH.clear();
+                        this._minW.clear();
                     }
                     this._retileAll(false);
                 });
@@ -167,7 +182,9 @@ export class Tiler {
         this._winIds.clear();
         this._floating.clear();
         this._targets.clear();
+        this._origRects.clear();
         this._minH.clear();
+        this._minW.clear();
         this._verifyIds.clear();
         this._settings = null;
     }
@@ -240,6 +257,7 @@ export class Tiler {
             lists: [...this._lists].map(([ws, list]) => [ws.index(), list.map(w => w.get_id())]),
             floating: [...this._floating].map(w => w.get_id()),
             minH: [...this._minH].map(([w, h]) => [w.get_id(), h]),
+            minW: [...this._minW].map(([w, width]) => [w.get_id(), width]),
         };
         this._settings.set_string('saved-state', JSON.stringify(state));
     }
@@ -316,7 +334,9 @@ export class Tiler {
         this._winIds.delete(w);
         const wasFloating = this._floating.delete(w);
         this._targets.delete(w);
+        this._origRects.delete(w);
         this._minH.delete(w);
+        this._minW.delete(w);
         this._endAnimation(w);
         if (this._focus === w)
             this._unfocus();
@@ -374,6 +394,11 @@ export class Tiler {
         const list = this._list(ws);
         if (list.includes(w))
             return;
+        if (!this._origRects.has(w) && !w.is_maximized() && !w.is_fullscreen()) {
+            const f = w.get_frame_rect();
+            if (f.width > MIN_WINDOW_DIM && f.height > MIN_WINDOW_DIM)
+                this._origRects.set(w, {width: f.width, height: f.height});
+        }
         if (w.is_maximized())
             w.unmaximize();
         if (this._visible(list).length < MAX_TILES) {
@@ -460,6 +485,16 @@ export class Tiler {
                     this._minH.set(w, h);
             }
         }
+        if (Array.isArray(saved?.minW)) {
+            for (const entry of saved.minW) {
+                if (!Array.isArray(entry) || entry.length < 2)
+                    continue;
+                const [id, width] = entry;
+                const w = byId.get(id);
+                if (w && typeof width === 'number' && Number.isFinite(width) && width > 0)
+                    this._minW.set(w, width);
+            }
+        }
 
         const savedLists = new Map();
         if (Array.isArray(saved?.lists)) {
@@ -529,7 +564,14 @@ export class Tiler {
         const minH = list.length === 3
             ? [this._minH.get(list[1]) ?? 0, this._minH.get(list[2]) ?? 0]
             : null;
-        return {rects: layout(area, list.length, g, minH, equalSplit), availStackH: area.height - 3 * g};
+        const minW = list.length >= 2
+            ? [this._minW.get(list[0]) ?? 0, Math.max(...list.slice(1).map(w => this._minW.get(w) ?? 0))]
+            : null;
+        return {
+            rects: layout(area, list.length, g, minH, equalSplit, minW),
+            availW: area.width - 3 * g,
+            availStackH: area.height - 3 * g,
+        };
     }
 
     _retile(ws, animate = true) {
@@ -540,12 +582,12 @@ export class Tiler {
             .filter(w => !w.is_fullscreen());
         if (!list.length)
             return;
-        const {rects, availStackH} = this._computeLayout(ws, list);
+        const {rects, availW, availStackH} = this._computeLayout(ws, list);
         list.forEach((w, i) => {
             this._targets.set(w, rects[i]);
             this._place(w, rects[i], animate);
         });
-        this._verify(ws, list, rects, availStackH, VERIFY_TRIES);
+        this._verify(ws, list, rects, availW, availStackH, VERIFY_TRIES);
         this._scheduleSave();
         this._debugDump('retile');
     }
@@ -566,16 +608,16 @@ export class Tiler {
         const list = this._visible(this._lists.get(ws) ?? []).filter(x => !x.is_fullscreen());
         if (!list.includes(w))
             return;
-        const {rects, availStackH} = this._computeLayout(ws, list);
+        const {rects, availW, availStackH} = this._computeLayout(ws, list);
         const idx = list.indexOf(w);
         this._place(w, rects[idx], false);
-        this._verify(ws, list, rects, availStackH, 2);
+        this._verify(ws, list, rects, availW, availStackH, 2);
     }
 
     // Clients may ignore the first configure (e.g. while mapping) or resize
-    // themselves later: re-apply until it sticks, adapt right-column split if
-    // one window has a taller min-height, or float windows that cannot fit.
-    _verify(ws, list, rects, availStackH, tries) {
+    // themselves later: re-apply until it sticks, adapt column split or right-stack
+    // split if a window has a larger min-width/min-height, or float windows that cannot fit.
+    _verify(ws, list, rects, availW, availStackH, tries) {
         this._cancelVerify(ws);
         const id = this._timeout(MINSIZE_CHECK_MS, () => {
             this._verifyIds.delete(ws);
@@ -586,13 +628,23 @@ export class Tiler {
                 return;
             if (tries > 1) {
                 bad.forEach(w => this._place(w, rects[list.indexOf(w)], false));
-                this._verify(ws, list, rects, availStackH, tries - 1);
+                this._verify(ws, list, rects, availW, availStackH, tries - 1);
                 return;
             }
             let changed = false;
             for (const w of bad) {
                 const i = list.indexOf(w);
                 const f = w.get_frame_rect(), r = rects[i];
+                if (list.length >= 2 && f.width > r.width + 2 && !this._minW.has(w)) {
+                    const otherMinW = i === 0
+                        ? Math.max(...list.slice(1).map(o => this._minW.get(o) ?? 0))
+                        : (this._minW.get(list[0]) ?? 0);
+                    if (availW - f.width >= Math.max(MIN_COL_WIDTH, otherMinW)) {
+                        this._minW.set(w, f.width);
+                        changed = true;
+                        break;
+                    }
+                }
                 const other = list[i === 1 ? 2 : 1];
                 if (list.length === 3 && i >= 1 && f.width <= r.width + 2 &&
                     !this._minH.has(w) && !this._minH.has(other) &&
@@ -604,8 +656,9 @@ export class Tiler {
                 if (f.width > r.width + 2 || f.height > r.height + 2) {
                     this._floating.add(w);
                     this._minH.delete(w);
+                    this._minW.delete(w);
                     this._removeFromLists(w);
-                    this._center(w);
+                    this._restoreAndCenter(w);
                     changed = true;
                 }
             }
@@ -687,6 +740,25 @@ export class Tiler {
             a.y + Math.round((a.height - f.height) / 2));
     }
 
+    _restoreAndCenter(w) {
+        const orig = this._origRects.get(w);
+        const a = w.get_work_area_current_monitor();
+        const f = w.get_frame_rect();
+        const width = orig ? Math.min(orig.width, a.width) : f.width;
+        const height = orig ? Math.min(orig.height, a.height) : f.height;
+        const x = a.x + Math.round((a.width - width) / 2);
+        const y = a.y + Math.round((a.height - height) / 2);
+        this._placing = true;
+        try {
+            if (orig)
+                w.move_resize_frame(true, x, y, width, height);
+            else
+                w.move_frame(true, x, y);
+        } finally {
+            this._placing = false;
+        }
+    }
+
     // ---------- focus border ----------
 
     _updateBorderStyle() {
@@ -758,6 +830,7 @@ export class Tiler {
             this._rebuild();
         } else if (key === 'gap' || key === 'equal-split') {
             this._minH.clear();
+            this._minW.clear();
             this._retileAll();
         } else if (key === 'border-width' || key === 'border-color' || key === 'use-accent-color')
             this._updateBorderStyle();
@@ -920,7 +993,7 @@ export class Tiler {
             return;
         this._floating.add(w);
         const ws = this._removeFromLists(w);
-        this._center(w);
+        this._restoreAndCenter(w);
         this._retile(ws);
         this._scheduleSave();
     }
