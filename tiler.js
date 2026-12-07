@@ -19,6 +19,7 @@ const FLOAT_TYPES = [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG,
 const MINSIZE_CHECK_MS = 150;
 const WORKAREA_DEBOUNCE_MS = 150;
 const SAVE_DEBOUNCE_MS = 300;
+const EMPTY_WS_DELAY_MS = 80;
 const VERIFY_TRIES = 6;
 const MIN_STACK_HEIGHT = 150;
 const MIN_COL_WIDTH = 400;
@@ -91,6 +92,7 @@ export class Tiler {
         this._sources = new Set();
         this._saveId = 0;
         this._workareaId = 0;
+        this._emptyWsId = 0;
         this._workareaSig = this._getWorkareaSig();
         this._swipeHooks = [];
         this._origGetNeighbor = null;
@@ -171,6 +173,7 @@ export class Tiler {
             this._endAnimation(w);
         this._saveId = this._clearTimeout(this._saveId);
         this._workareaId = this._clearTimeout(this._workareaId);
+        this._emptyWsId = this._clearTimeout(this._emptyWsId);
         for (const id of this._sources)
             GLib.source_remove(id);
         this._sources.clear();
@@ -330,6 +333,7 @@ export class Tiler {
     }
 
     _untrack(w) {
+        const winWs = w.get_workspace();
         this._winIds.get(w)?.forEach(id => w.disconnect(id));
         this._winIds.delete(w);
         const wasFloating = this._floating.delete(w);
@@ -345,6 +349,50 @@ export class Tiler {
             this._retile(ws);
         if (ws || wasFloating)
             this._scheduleSave();
+        const closedWs = winWs ?? ws;
+        if (closedWs && closedWs === global.workspace_manager.get_active_workspace() &&
+            this._settings?.get_boolean('switch-on-empty-workspace'))
+            this._scheduleEmptyWorkspaceSwitch(closedWs);
+    }
+
+    _hasWindows(ws, exclude = null) {
+        return ws.list_windows().some(x =>
+            x !== exclude && !x.is_on_all_workspaces() && !x.minimized &&
+            !this._isIgnored(x) && this._winIds.has(x));
+    }
+
+    _scheduleEmptyWorkspaceSwitch(ws) {
+        this._emptyWsId = this._clearTimeout(this._emptyWsId);
+        this._emptyWsId = this._timeout(EMPTY_WS_DELAY_MS, () => {
+            this._emptyWsId = 0;
+            if (!this._settings?.get_boolean('switch-on-empty-workspace') || Main.overview.visible)
+                return;
+            const wm = global.workspace_manager;
+            const active = wm.get_active_workspace();
+            if (!active || active !== ws || this._hasWindows(active))
+                return;
+            const idx = active.index();
+            const n = wm.get_n_workspaces();
+            let target = null;
+            for (let i = idx - 1; i >= 0; i--) {
+                const cand = wm.get_workspace_by_index(i);
+                if (cand && this._hasWindows(cand)) {
+                    target = cand;
+                    break;
+                }
+            }
+            if (!target) {
+                for (let i = idx + 1; i < n; i++) {
+                    const cand = wm.get_workspace_by_index(i);
+                    if (cand && this._hasWindows(cand)) {
+                        target = cand;
+                        break;
+                    }
+                }
+            }
+            if (target)
+                target.activate(global.get_current_time());
+        });
     }
 
     _isTileable(w) {

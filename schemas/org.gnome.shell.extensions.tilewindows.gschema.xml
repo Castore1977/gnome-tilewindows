@@ -5,6 +5,7 @@
     <key name="equal-split" type="b"><default>false</default></key>
     <key name="invert-workspace-swipe" type="b"><default>false</default></key>
     <key name="workspace-wrap-around" type="b"><default>false</default></key>
+    <key name="switch-on-empty-workspace" type="b"><default>true</default></key>
     <key name="gap" type="i"><range min="0" max="64"/><default>8</default></key>
     <key name="border-width" type="i"><range min="0" max="16"/><default>3</default></key>
     <key name="use-accent-color" type="b"><default>true</default></key>

@@ -83,3 +83,9 @@ msgstr "Scorrimento circolare dei desktop"
 
 msgid "Wrap around between first and last workspace (keyboard and trackpad)"
 msgstr "Cicla tra il primo e l'ultimo desktop (tastiera e trackpad)"
+
+msgid "Switch away from empty workspace"
+msgstr "Lascia desktop vuoto alla chiusura"
+
+msgid "When closing the last window, switch to the nearest non-empty workspace"
+msgstr "Quando chiudi l'ultima finestra, passa al desktop pieno più vicino"

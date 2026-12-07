@@ -53,6 +53,12 @@ export default class TileWindowsPrefs extends ExtensionPreferences {
         });
         settings.bind('workspace-wrap-around', wrapAround, 'active', Gio.SettingsBindFlags.DEFAULT);
         gestures.add(wrapAround);
+        const switchOnEmpty = new Adw.SwitchRow({
+            title: _('Switch away from empty workspace'),
+            subtitle: _('When closing the last window, switch to the nearest non-empty workspace'),
+        });
+        settings.bind('switch-on-empty-workspace', switchOnEmpty, 'active', Gio.SettingsBindFlags.DEFAULT);
+        gestures.add(switchOnEmpty);
         general.add(gestures);
 
         window.add(general);
