@@ -9,8 +9,8 @@ Questa guida illustra l'utilizzo quotidiano, le scorciatoie da tastiera, le pref
 TileWindows gestisce automaticamente fino a **3 finestre affiancate per spazio di lavoro**, senza alberi di divisione complessi da configurare:
 
 - **1 finestra:** Occupa tutta l'area utile dello schermo (rispettando il gap configurato).
-- **2 finestre:** Colonna sinistra **Principale** (**2/3** della larghezza) + colonna destra **Stack** (**1/3**). Puoi attivare la divisione **50/50** dalle Preferenze.
-- **3 finestre:** Colonna sinistra **Principale** (**2/3**, oppure **50%** con divisione 50/50) + colonna destra **Stack** divisa verticalmente in due (sopra/sotto). Se un'app nello stack ha un'altezza minima elevata, la divisione si adatta automaticamente per evitare tagli.
+- **2 finestre:** Colonna sinistra **Principale** (**2/3** della larghezza) + colonna destra **Stack** (**1/3**). Attiva **Divisione 50/50** nelle Preferenze per dividere lo schermo a metà (**50% / 50%**); la modifica si applica subito a tutti gli spazi di lavoro.
+- **3 finestre:** Colonna sinistra **Principale** (**2/3** come predefinito, oppure **50%** con **Divisione 50/50** attiva) + colonna destra **Stack** divisa verticalmente in due (sopra/sotto). Se un'app nello stack ha un'altezza minima elevata, la divisione si adatta automaticamente per evitare tagli.
 - **4ª finestra (Overflow):** Viene spostata automaticamente su uno spazio di lavoro vuoto oppure ne apre uno nuovo.
 - **Scambio Drag & Drop:** Trascina con il mouse una finestra affiancata sopra un'altra sullo stesso desktop per scambiarle di posto.
 - **Finestre massimizzate e dialoghi:** Le app aperte massimizzate (es. browser) vengono automaticamente demassimizzate e inserite nel layout; dialoghi modali e finestre di utilità restano flottanti.
