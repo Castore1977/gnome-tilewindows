@@ -21,6 +21,13 @@ const WORKAREA_DEBOUNCE_MS = 150;
 const SAVE_DEBOUNCE_MS = 300;
 const VERIFY_TRIES = 6;
 const MIN_STACK_HEIGHT = 150;
+const MIN_WINDOW_DIM = 10;
+const IGNORED_APPS = new Set([
+    'io.github.bugaevc.wl-clipboard',
+    'wl-clipboard',
+    'wl-copy',
+    'wl-paste',
+]);
 const DEBUG = GLib.getenv('TILEWINDOWS_DEBUG') === '1';
 
 function sameRect(a, b) {
@@ -87,8 +94,12 @@ export class Tiler {
         this._accentId = St.Settings.get().connect('notify::accent-color',
             () => this._updateBorderStyle());
         this._overviewIds = [
-            Main.overview.connect('showing', () => this._border.hide()),
-            Main.overview.connect('hiding', () => this._syncBorder()),
+            Main.overview.connect('showing', () => {
+                for (const w of [...this._clones.keys()])
+                    this._endAnimation(w);
+                this._border.hide();
+            }),
+            Main.overview.connect('hidden', () => this._syncBorder()),
         ];
         const d = global.display;
         this._displayIds = [
@@ -245,16 +256,30 @@ export class Tiler {
 
     // ---------- window bookkeeping ----------
 
+    _isIgnored(w) {
+        if (!w || w.is_override_redirect() || !FLOAT_TYPES.includes(w.get_window_type()))
+            return true;
+        const wmClass = w.get_wm_class()?.toLowerCase() ?? '';
+        const wmInst = w.get_wm_class_instance()?.toLowerCase() ?? '';
+        const title = w.get_title()?.toLowerCase() ?? '';
+        if (IGNORED_APPS.has(wmClass) || IGNORED_APPS.has(wmInst) || IGNORED_APPS.has(title))
+            return true;
+        const f = w.get_frame_rect();
+        if (f.width <= MIN_WINDOW_DIM && f.height <= MIN_WINDOW_DIM)
+            return true;
+        return false;
+    }
+
     _onReady(w) {
         if (DEBUG)
-            printerr(`[TileWindows:ready] title="${w.get_title()}" type=${w.get_window_type()} or=${w.is_override_redirect()} trans=${!!w.get_transient_for()} skip=${w.is_skip_taskbar()} allws=${w.is_on_all_workspaces()} resize=${w.allows_resize()} max=${w.is_maximized()} rect=${w.get_frame_rect().width}x${w.get_frame_rect().height}`);
-        if (this._winIds.has(w) || !w.get_compositor_private())
+            printerr(`[TileWindows:ready] title="${w.get_title()}" wmClass="${w.get_wm_class()}" type=${w.get_window_type()} or=${w.is_override_redirect()} trans=${!!w.get_transient_for()} skip=${w.is_skip_taskbar()} allws=${w.is_on_all_workspaces()} resize=${w.allows_resize()} max=${w.is_maximized()} rect=${w.get_frame_rect().width}x${w.get_frame_rect().height}`);
+        if (this._winIds.has(w) || !w.get_compositor_private() || this._isIgnored(w))
             return;
         this._track(w);
         if (this._enabled) {
             if (this._isTileable(w))
                 this._insert(w, w.get_workspace(), {activate: true});
-            else if (FLOAT_TYPES.includes(w.get_window_type()))
+            else if (!w.get_transient_for() && !w.is_skip_taskbar())
                 this._center(w);
         }
         if (global.display.focus_window === w)
@@ -262,14 +287,16 @@ export class Tiler {
     }
 
     _track(w) {
-        if (w.is_override_redirect() || !FLOAT_TYPES.includes(w.get_window_type()))
+        if (this._isIgnored(w))
             return;
         this._winIds.set(w, [
             w.connect('unmanaging', () => this._untrack(w)),
             w.connect('workspace-changed', () => this._onWorkspaceChanged(w)),
             w.connect('notify::minimized', () => this._onMinimized(w)),
             w.connect('notify::fullscreen', () => {
-                this._retile(w.get_workspace());
+                if (w.is_fullscreen())
+                    this._endAnimation(w);
+                this._retile(w.get_workspace(), !w.is_fullscreen());
                 this._syncBorder();
             }),
             w.connect('notify::maximized-horizontally', () => {
@@ -287,15 +314,17 @@ export class Tiler {
     _untrack(w) {
         this._winIds.get(w)?.forEach(id => w.disconnect(id));
         this._winIds.delete(w);
-        this._floating.delete(w);
+        const wasFloating = this._floating.delete(w);
         this._targets.delete(w);
         this._minH.delete(w);
         this._endAnimation(w);
         if (this._focus === w)
             this._unfocus();
         const ws = this._removeFromLists(w);
-        this._retile(ws);
-        this._scheduleSave();
+        if (ws)
+            this._retile(ws);
+        if (ws || wasFloating)
+            this._scheduleSave();
     }
 
     _isTileable(w) {
@@ -394,6 +423,8 @@ export class Tiler {
     }
 
     _onMinimized(w) {
+        if (w.minimized)
+            this._endAnimation(w);
         const ws = w.get_workspace();
         const list = this._lists.get(ws);
         if (!list?.includes(w))
@@ -591,14 +622,19 @@ export class Tiler {
         if (wasMaximized)
             w.unmaximize();
         const old = w.get_frame_rect();
-        if (!wasMaximized && sameRect(old, r))
+        if (!wasMaximized && sameRect(old, r)) {
+            if (!animate)
+                this._endAnimation(w);
             return;
+        }
         const actor = w.get_compositor_private();
         const dur = this._settings.get_int('animation-duration');
         if (!wasMaximized && animate && dur > 0 && actor?.visible && !Main.overview.visible &&
             w.get_workspace() === global.workspace_manager.get_active_workspace() &&
             old.width > 0 && old.height > 0)
             this._animate(w, actor, old, r, dur);
+        else
+            this._endAnimation(w);
         this._placing = true;
         try {
             w.move_resize_frame(true, r.x, r.y, r.width, r.height);
@@ -672,8 +708,11 @@ export class Tiler {
     }
 
     _updateFocus() {
-        this._unfocus();
         const w = global.display.focus_window;
+        if (w && this._isIgnored(w) && this._focus &&
+            this._winIds.has(this._focus) && !this._focus.minimized)
+            return;
+        this._unfocus();
         if (!w || !this._winIds.has(w))
             return;
         this._focus = w;
@@ -688,7 +727,8 @@ export class Tiler {
         const w = this._focus;
         const b = this._settings?.get_int('border-width') ?? 0;
         const actor = w?.get_compositor_private();
-        if (!actor || b === 0 || w.minimized || w.is_fullscreen() ||
+        if (!actor || !actor.visible || actor.get_parent() !== global.window_group ||
+            b === 0 || w.minimized || w.is_fullscreen() ||
             this._clones.has(w) || Main.overview.visible) {
             if (DEBUG)
                 printerr(`[TileWindows:border-hide] focus=${w?.get_title()} actor=${!!actor} b=${b} clone=${this._clones.has(w)} ov=${Main.overview.visible}`);
@@ -696,6 +736,10 @@ export class Tiler {
             return;
         }
         const f = w.get_frame_rect();
+        if (f.width <= 0 || f.height <= 0) {
+            this._border?.hide();
+            return;
+        }
         this._border.set_position(f.x - b, f.y - b);
         this._border.set_size(f.width + 2 * b, f.height + 2 * b);
         global.window_group.set_child_above_sibling(this._border, actor);
@@ -711,8 +755,6 @@ export class Tiler {
             if (!this._enabled && this._saveId)
                 this._saveState(true);
             this._setBuiltinOverrides(this._enabled);
-            this._hookSwipeGesture(Main.wm._workspaceAnimation?._swipeTracker);
-            this._hookSwipeGesture(Main.overview._overview?.controls?._workspacesDisplay?._swipeTracker);
             this._rebuild();
         } else if (key === 'gap' || key === 'equal-split') {
             this._minH.clear();
@@ -737,7 +779,7 @@ export class Tiler {
 
     _hookSwipeGesture(tracker) {
         const gesture = tracker?._touchpadGesture;
-        if (!gesture)
+        if (!gesture || this._swipeHooks.some(([g]) => g === gesture))
             return;
         const origEmit = gesture.emit;
         const tiler = this;
@@ -751,8 +793,10 @@ export class Tiler {
     }
 
     _unhookSwipeGestures() {
-        for (const [gesture, origEmit] of this._swipeHooks)
+        for (let i = this._swipeHooks.length - 1; i >= 0; i--) {
+            const [gesture, origEmit] = this._swipeHooks[i];
             gesture.emit = origEmit;
+        }
         this._swipeHooks = [];
     }
 
@@ -931,7 +975,9 @@ export class Tiler {
             op === Meta.GrabOp.KEYBOARD_MOVING;
         const list = this._lists.get(ws);
         const i = list?.indexOf(w) ?? -1;
-        if (isMove && i >= 0) {
+        if (i < 0)
+            return;
+        if (isMove) {
             const [px, py] = global.get_pointer();
             const f = w.get_frame_rect();
             const cx = f.x + f.width / 2, cy = f.y + f.height / 2;
