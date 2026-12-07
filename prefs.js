@@ -25,6 +25,12 @@ export default class TileWindowsPrefs extends ExtensionPreferences {
         const enabled = new Adw.SwitchRow({title: _('Tiling enabled')});
         settings.bind('tiling-enabled', enabled, 'active', Gio.SettingsBindFlags.DEFAULT);
         tiling.add(enabled);
+        const equalSplit = new Adw.SwitchRow({
+            title: _('Equal 50/50 split'),
+            subtitle: _('Split screen 50/50 instead of 2/3 and 1/3'),
+        });
+        settings.bind('equal-split', equalSplit, 'active', Gio.SettingsBindFlags.DEFAULT);
+        tiling.add(equalSplit);
         tiling.add(this._spin(settings, 'gap', _('Gap between windows (px)'), 0, 64));
         tiling.add(this._spin(settings, 'animation-duration', _('Animation duration (ms, 0 = off)'), 0, 1000, 10));
         general.add(tiling);

@@ -16,8 +16,8 @@ A lightweight, predictable **Master/Stack tiling extension** for **GNOME Shell 5
 
 - **Master/Stack Layout (max 3 windows per workspace):**
   - **1 window:** full usable area (with configurable gap).
-  - **2 windows:** 2/3 left (**Main**) + 1/3 right (**Stack**).
-  - **3 windows:** 2/3 left (**Main**) + 1/3 right split vertically (top/bottom), adapting automatically to tall minimum-height apps.
+  - **2 windows:** 2/3 left (**Main**) + 1/3 right (**Stack**), with an optional **50/50 equal split** toggle in Preferences.
+  - **3 windows:** 2/3 left (**Main**) + 1/3 right split vertically (top/bottom) — or 50/50 when equal split is enabled — adapting automatically to tall minimum-height apps.
   - **4th window overflow:** automatically opens on a new or empty workspace.
 - **Drag & Drop Swap:** Drag a tiled window onto another tiled window on the same workspace to swap them.
 - **Focus Border:** Configurable width (`0–16 px`), synced automatically with your GNOME system accent color or a custom color.

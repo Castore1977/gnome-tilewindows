@@ -33,6 +33,12 @@ msgstr "Tiling"
 msgid "Tiling enabled"
 msgstr "Tiling attivo"
 
+msgid "Equal 50/50 split"
+msgstr "Divisione 50/50"
+
+msgid "Split screen 50/50 instead of 2/3 and 1/3"
+msgstr "Dividi lo schermo al 50% invece di 2/3 e 1/3"
+
 msgid "Gap between windows (px)"
 msgstr "Spazio tra le finestre (px)"
 

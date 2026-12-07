@@ -9,8 +9,8 @@ This guide covers daily usage, keyboard shortcuts, graphical preferences, and tr
 TileWindows manages up to **3 tiled windows per workspace** with zero manual split trees to maintain:
 
 - **1 window:** Fills the entire usable work area (respecting the configured gap).
-- **2 windows:** Left **Main** column (**2/3** width) + right **Stack** column (**1/3** width).
-- **3 windows:** Left **Main** column (**2/3** width) + right **Stack** split vertically (top/bottom). If one of the stacked apps has a large minimum height, TileWindows automatically adapts the split ratio so nothing clips off-screen.
+- **2 windows:** Left **Main** column (**2/3** width) + right **Stack** column (**1/3** width). You can switch to a **50/50** split in Preferences.
+- **3 windows:** Left **Main** column (**2/3** width, or **50%** with equal split) + right **Stack** split vertically (top/bottom). If one of the stacked apps has a large minimum height, TileWindows automatically adapts the split ratio so nothing clips off-screen.
 - **4th window (Overflow):** Automatically moved to an empty workspace or opens a new workspace.
 - **Drag & Drop Swap:** Grab any tiled window with the mouse and drop it onto another tiled window on the same workspace to swap their positions.
 - **Maximized & Dialog Windows:** Normal maximized apps (such as browsers) are smoothly unmaximized and tiled automatically; modal dialogs and non-tileable utility popups stay floating.
@@ -43,6 +43,7 @@ Open preferences via the **GNOME Extensions** app or with `gnome-extensions pref
 | Option | Default | Description |
 | :--- | :---: | :--- |
 | **Tiling enabled** | `On` | Globally enables or pauses automatic tiling |
+| **Equal 50/50 split** | `Off` | Splits the screen 50/50 instead of the default 2/3 and 1/3 layout |
 | **Gap between windows (px)** | `8 px` | Space around and between tiled windows (`0–64 px`) |
 | **Animation duration (ms)** | `150 ms` | Smooth transition duration (`0–1000 ms`, `0` = off) |
 

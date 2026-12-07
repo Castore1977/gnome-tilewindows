@@ -28,12 +28,12 @@ function sameRect(a, b) {
         Math.abs(a.width - b.width) <= 2 && Math.abs(a.height - b.height) <= 2;
 }
 
-// n = 1: full; n = 2: 2/3 | 1/3; n = 3: 2/3 | (1/3 top, 1/3 bottom)
-function layout(a, n, g, minH = null) {
+// n = 1: full; n = 2: 2/3 | 1/3 (or 50/50); n = 3: main | (right top, right bottom)
+function layout(a, n, g, minH = null, equalSplit = false) {
     const x = a.x + g, y = a.y + g, w = a.width - 2 * g, h = a.height - 2 * g;
     if (n === 1)
         return [{x, y, width: w, height: h}];
-    const mw = Math.round((w - g) * 2 / 3);
+    const mw = Math.round((w - g) * (equalSplit ? 0.5 : 2 / 3));
     const sx = x + mw + g, sw = w - mw - g;
     const rects = [{x, y, width: mw, height: h}];
     if (n === 2) {
@@ -494,10 +494,11 @@ export class Tiler {
     _computeLayout(ws, list) {
         const area = ws.get_work_area_for_monitor(list[0].get_monitor());
         const g = this._settings.get_int('gap');
+        const equalSplit = this._settings.get_boolean('equal-split');
         const minH = list.length === 3
             ? [this._minH.get(list[1]) ?? 0, this._minH.get(list[2]) ?? 0]
             : null;
-        return {rects: layout(area, list.length, g, minH), availStackH: area.height - 3 * g};
+        return {rects: layout(area, list.length, g, minH, equalSplit), availStackH: area.height - 3 * g};
     }
 
     _retile(ws, animate = true) {
@@ -713,7 +714,7 @@ export class Tiler {
             this._hookSwipeGesture(Main.wm._workspaceAnimation?._swipeTracker);
             this._hookSwipeGesture(Main.overview._overview?.controls?._workspacesDisplay?._swipeTracker);
             this._rebuild();
-        } else if (key === 'gap') {
+        } else if (key === 'gap' || key === 'equal-split') {
             this._minH.clear();
             this._retileAll();
         } else if (key === 'border-width' || key === 'border-color' || key === 'use-accent-color')

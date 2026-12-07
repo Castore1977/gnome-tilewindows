@@ -16,8 +16,8 @@ Un'estensione di **tiling Master/Stack** leggera e prevedibile per **GNOME Shell
 
 - **Layout Master/Stack (massimo 3 finestre per spazio di lavoro):**
   - **1 finestra:** piena area utile (con spaziatura configurabile).
-  - **2 finestre:** 2/3 a sinistra (**Principale**) + 1/3 a destra (**Stack**).
-  - **3 finestre:** 2/3 a sinistra (**Principale**) + 1/3 a destra diviso in due (sopra/sotto) con adattamento automatico per le app con altezza minima elevata.
+  - **2 finestre:** 2/3 a sinistra (**Principale**) + 1/3 a destra (**Stack**), con opzione **Divisione 50/50** attivabile nelle Preferenze.
+  - **3 finestre:** 2/3 a sinistra (**Principale**) + 1/3 a destra diviso in due (sopra/sotto) — oppure 50/50 se l'opzione è attiva — con adattamento automatico per le app con altezza minima elevata.
   - **Overflow alla 4ª finestra:** apre automaticamente la 4ª finestra in uno spazio di lavoro vuoto o ne crea uno nuovo.
 - **Scambio Drag & Drop:** Trascina una finestra affiancata sopra un'altra sullo stesso desktop per scambiarle di posto.
 - **Bordo Finestra Attiva:** Spessore regolabile (`0–16 px`), coordinato automaticamente al colore d'accento di GNOME oppure personalizzato.
