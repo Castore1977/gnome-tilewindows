@@ -51,6 +51,7 @@ Apri le preferenze dall'app **Estensioni** oppure lanciando `gnome-extensions pr
 | Opzione | Predefinito | Descrizione |
 | :--- | :---: | :--- |
 | **Spessore bordo (px)** | `3 px` | Spessore del bordo luminoso sulla finestra attiva (`0–16 px`, `0` = disattivato) |
+| **Raggio angoli (px)** | `15 px` | Raggio interno degli angoli per seguire la finestra (`0–32 px`, `15 px` = predefinito GNOME/Libadwaita) |
 | **Usa il colore di accento di sistema** | `Attivo` | Usa automaticamente il colore di accento configurato in GNOME |
 | **Colore bordo personalizzato** | `#3584e4` | Selettore colore manuale (attivo se disabiliti il colore di accento di sistema) |
 
@@ -59,6 +60,7 @@ Apri le preferenze dall'app **Estensioni** oppure lanciando `gnome-extensions pr
 | :--- | :---: | :--- |
 | **Inverti swipe su trackpad per cambio desktop** | `Disattivo` | Inverte la direzione dello swipe orizzontale tra desktop sul trackpad |
 | **Scorrimento circolare dei desktop** | `Disattivo` | Cicla tra il primo e l'ultimo desktop (sia da tastiera sia da trackpad) |
+| **Lascia desktop vuoto alla chiusura** | `Attivo` | Passa al desktop pieno più vicino quando chiudi l'ultima finestra |
 
 ---
 

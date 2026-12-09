@@ -20,7 +20,7 @@ Un'estensione di **tiling Master/Stack** leggera e prevedibile per **GNOME Shell
   - **3 finestre:** 2/3 a sinistra (**Principale**) + 1/3 a destra diviso in due (sopra/sotto) — oppure 50/50 se l'opzione è attiva — con adattamento automatico per le app con altezza minima elevata.
   - **Overflow alla 4ª finestra:** apre automaticamente la 4ª finestra in uno spazio di lavoro vuoto o ne crea uno nuovo.
 - **Scambio Drag & Drop:** Trascina una finestra affiancata sopra un'altra sullo stesso desktop per scambiarle di posto.
-- **Bordo Finestra Attiva:** Spessore regolabile (`0–16 px`), coordinato automaticamente al colore d'accento di GNOME oppure personalizzato.
+- **Bordo Finestra Attiva:** Spessore regolabile (`0–16 px`) e raggio angoli (`0–32 px`, predefinito `15 px` allineato alle finestre GNOME/Libadwaita), coordinato automaticamente al colore d'accento di GNOME oppure personalizzato.
 - **Animazioni Fluide:** Durata transizione configurabile (`0–1000 ms`, `0` per disattivarle).
 - **Gesti e Spazi di Lavoro:** Inversione opzionale dello swipe su trackpad e scorrimento circolare tra primo e ultimo desktop (tastiera e trackpad).
 - **Persistenza Layout:** Conserva l'ordine delle finestre anche dopo blocco schermo e sospensione.

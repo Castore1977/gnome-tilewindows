@@ -51,6 +51,9 @@ msgstr "Bordo finestra attiva"
 msgid "Border width (px, 0 = off)"
 msgstr "Spessore bordo (px, 0 = disattivato)"
 
+msgid "Corner radius (px, 15 = GNOME default)"
+msgstr "Raggio angoli (px, 15 = predefinito GNOME)"
+
 msgid "Use system accent color"
 msgstr "Usa il colore di accento di sistema"
 

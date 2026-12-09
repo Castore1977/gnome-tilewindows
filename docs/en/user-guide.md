@@ -51,6 +51,7 @@ Open preferences via the **GNOME Extensions** app or with `gnome-extensions pref
 | Option | Default | Description |
 | :--- | :---: | :--- |
 | **Border width (px)** | `3 px` | Highlight border thickness around the active window (`0–16 px`, `0` = off) |
+| **Corner radius (px)** | `15 px` | Inner corner radius matching window corners (`0–32 px`, `15 px` = GNOME/Libadwaita default) |
 | **Use system accent color** | `On` | Automatically matches GNOME's system accent color |
 | **Custom border color** | `#3584e4` | Custom color picker (active when system accent color is turned off) |
 
@@ -59,6 +60,7 @@ Open preferences via the **GNOME Extensions** app or with `gnome-extensions pref
 | :--- | :---: | :--- |
 | **Invert trackpad workspace swipe** | `Off` | Reverses horizontal trackpad workspace swipe direction |
 | **Circular workspace switching** | `Off` | Wraps around between the first and last workspace (keyboard & trackpad) |
+| **Switch away from empty workspace** | `On` | Switches to the nearest non-empty workspace when closing the last window |
 
 ---
 

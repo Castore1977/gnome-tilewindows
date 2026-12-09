@@ -361,6 +361,26 @@ export class Tiler {
             !this._isIgnored(x) && this._winIds.has(x));
     }
 
+    _getMainWindow(ws) {
+        if (this._enabled) {
+            const tiled = this._visible(this._lists.get(ws) ?? []);
+            if (tiled.length > 0)
+                return tiled[0];
+        }
+        const candidates = ws.list_windows().filter(x =>
+            !x.is_on_all_workspaces() && !x.minimized &&
+            !this._isIgnored(x) && this._winIds.has(x));
+        if (candidates.length === 0)
+            return null;
+        if (candidates.length === 1)
+            return candidates[0];
+        return candidates.reduce((best, w) => {
+            const br = best.get_frame_rect();
+            const wr = w.get_frame_rect();
+            return (wr.x < br.x || (wr.x === br.x && wr.y < br.y)) ? w : best;
+        });
+    }
+
     _scheduleEmptyWorkspaceSwitch(ws) {
         this._emptyWsId = this._clearTimeout(this._emptyWsId);
         this._emptyWsId = this._timeout(EMPTY_WS_DELAY_MS, () => {
@@ -390,8 +410,14 @@ export class Tiler {
                     }
                 }
             }
-            if (target)
-                target.activate(global.get_current_time());
+            if (target) {
+                const now = global.get_current_time();
+                const mainWin = this._getMainWindow(target);
+                if (mainWin)
+                    target.activate_with_focus(mainWin, now);
+                else
+                    target.activate(now);
+            }
         });
     }
 
@@ -811,10 +837,12 @@ export class Tiler {
 
     _updateBorderStyle() {
         const b = this._settings.get_int('border-width');
+        const r = this._settings.get_int('border-radius');
+        const outerRadius = r > 0 ? b + r : 0;
         const color = this._settings.get_boolean('use-accent-color')
             ? '-st-accent-color' : this._settings.get_string('border-color');
         this._border.set_style(
-            `background-color: transparent; border: ${b}px solid ${color}; border-radius: ${b + 10}px;`
+            `background-color: transparent; border: ${b}px solid ${color}; border-radius: ${outerRadius}px;`
         );
         this._syncBorder();
     }
@@ -860,12 +888,14 @@ export class Tiler {
             this._border?.hide();
             return;
         }
-        this._border.set_position(f.x - b, f.y - b);
-        this._border.set_size(f.width + 2 * b, f.height + 2 * b);
+        const sf = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        const bp = b * sf;
+        this._border.set_position(f.x - bp, f.y - bp);
+        this._border.set_size(f.width + 2 * bp, f.height + 2 * bp);
         global.window_group.set_child_above_sibling(this._border, actor);
         this._border.show();
         if (DEBUG)
-            printerr(`[TileWindows:border-show] focus=${w.get_title()} pos=${f.x - b},${f.y - b} size=${f.width + 2 * b}x${f.height + 2 * b}`);
+            printerr(`[TileWindows:border-show] focus=${w.get_title()} pos=${f.x - bp},${f.y - bp} size=${f.width + 2 * bp}x${f.height + 2 * bp}`);
     }
 
     // ---------- settings & keys ----------
@@ -880,7 +910,8 @@ export class Tiler {
             this._minH.clear();
             this._minW.clear();
             this._retileAll();
-        } else if (key === 'border-width' || key === 'border-color' || key === 'use-accent-color')
+        } else if (key === 'border-width' || key === 'border-radius' ||
+                   key === 'border-color' || key === 'use-accent-color')
             this._updateBorderStyle();
         else if (key === 'workspace-wrap-around')
             this._setWorkspaceWrapAround(this._settings.get_boolean('workspace-wrap-around'));

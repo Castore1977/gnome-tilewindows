@@ -37,6 +37,7 @@ export default class TileWindowsPrefs extends ExtensionPreferences {
 
         const border = new Adw.PreferencesGroup({title: _('Focus border')});
         border.add(this._spin(settings, 'border-width', _('Border width (px, 0 = off)'), 0, 16));
+        border.add(this._spin(settings, 'border-radius', _('Corner radius (px, 15 = GNOME default)'), 0, 32));
         const accent = new Adw.SwitchRow({title: _('Use system accent color')});
         settings.bind('use-accent-color', accent, 'active', Gio.SettingsBindFlags.DEFAULT);
         border.add(accent);

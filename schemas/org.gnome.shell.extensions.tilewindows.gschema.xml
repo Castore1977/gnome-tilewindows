@@ -8,6 +8,7 @@
     <key name="switch-on-empty-workspace" type="b"><default>true</default></key>
     <key name="gap" type="i"><range min="0" max="64"/><default>8</default></key>
     <key name="border-width" type="i"><range min="0" max="16"/><default>3</default></key>
+    <key name="border-radius" type="i"><range min="0" max="32"/><default>15</default></key>
     <key name="use-accent-color" type="b"><default>true</default></key>
     <key name="border-color" type="s"><default>'#3584e4'</default></key>
     <key name="animation-duration" type="i"><range min="0" max="1000"/><default>150</default></key>
