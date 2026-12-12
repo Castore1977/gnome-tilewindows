@@ -18,13 +18,14 @@ A lightweight, predictable **Master/Stack tiling extension** for **GNOME Shell 5
   - **1 window:** full usable area (with configurable gap).
   - **2 windows:** 2/3 left (**Main**) + 1/3 right (**Stack**), with an optional **50/50 equal split** toggle in Preferences.
   - **3 windows:** 2/3 left (**Main**) + 1/3 right split vertically (top/bottom) — or 50/50 when equal split is enabled — adapting automatically to tall minimum-height apps.
-  - **4th window overflow:** automatically opens on a new or empty workspace.
+  - **4th window overflow:** automatically opens on a new or empty workspace (and respects GNOME's `workspaces-only-on-primary`, overflowing from a full secondary monitor to the primary monitor).
+- **Multi-Monitor Support:** Independent tiling per monitor, seamless drag-and-drop between monitors (opening full-tile on an empty monitor), `Ctrl+Alt+Return` shortcut to move the focused window to the next monitor, and cross-monitor directional focus (`Super+Alt+Arrows`).
 - **Drag & Drop Swap:** Drag a tiled window onto another tiled window on the same workspace to swap them.
 - **Focus Border:** Configurable width (`0–16 px`) and corner radius (`0–32 px`, default `15 px` matching GNOME/Libadwaita windows), synced automatically with your GNOME system accent color or a custom color.
 - **Smooth Animations:** Configurable `Clutter` transition duration (`0–1000 ms`, or `0` to disable).
 - **Workspace Gestures:** Optional inverted trackpad workspace swipe and circular workspace wrap-around (keyboard & trackpad).
 - **Layout Persistence:** Restores your tiled layout across screen lock and standby.
-- **Full Keyboard Control:** Customizable shortcuts in the native GNOME Preferences window (`Super+Return` / `Super+KP_Enter`, `Super+Arrows`, `Super+Alt+Arrows`, `Super+Shift+F`, `Super+Shift+T`).
+- **Full Keyboard Control:** Customizable shortcuts in the native GNOME Preferences window (`Super+Return` / `Super+KP_Enter`, `Ctrl+Alt+Return` / `Ctrl+Alt+KP_Enter`, `Super+Arrows`, `Super+Alt+Arrows`, `Super+Shift+F`, `Super+Shift+T`).
 
 ---
 

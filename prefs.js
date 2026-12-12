@@ -7,6 +7,7 @@ import {ExtensionPreferences, gettext as _} from 'resource:///org/gnome/Shell/Ex
 
 const SHORTCUTS = [
     ['swap-main', () => _('Swap focused window with main')],
+    ['move-to-monitor', () => _('Move focused window to next monitor')],
     ['toggle-float', () => _('Toggle floating')],
     ['toggle-tiling', () => _('Pause / resume tiling')],
     ['focus-left', () => _('Focus left')],
@@ -107,7 +108,8 @@ export default class TileWindowsPrefs extends ExtensionPreferences {
         row.connect('activated', () => this._capture(window, title, accel => {
             if (!accel) {
                 settings.set_strv(key, []);
-            } else if (key === 'swap-main' && (accel.endsWith('Return') || accel.endsWith('KP_Enter'))) {
+            } else if ((key === 'swap-main' || key === 'move-to-monitor') &&
+                (accel.endsWith('Return') || accel.endsWith('KP_Enter'))) {
                 const base = accel.replace(/(KP_Enter|Return)$/, '');
                 settings.set_strv(key, [`${base}Return`, `${base}KP_Enter`]);
             } else {

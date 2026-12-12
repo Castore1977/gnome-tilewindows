@@ -13,6 +13,7 @@
     <key name="border-color" type="s"><default>'#3584e4'</default></key>
     <key name="animation-duration" type="i"><range min="0" max="1000"/><default>150</default></key>
     <key name="swap-main" type="as"><default><![CDATA[['<Super>Return', '<Super>KP_Enter']]]></default></key>
+    <key name="move-to-monitor" type="as"><default><![CDATA[['<Control><Alt>Return', '<Control><Alt>KP_Enter']]]></default></key>
     <key name="toggle-float" type="as"><default><![CDATA[['<Super><Shift>f']]]></default></key>
     <key name="toggle-tiling" type="as"><default><![CDATA[['<Super><Shift>t']]]></default></key>
     <key name="focus-left" type="as"><default><![CDATA[['<Super><Alt>Left']]]></default></key>

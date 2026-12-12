@@ -6,6 +6,9 @@ msgstr ""
 msgid "Swap focused window with main"
 msgstr "Scambia la finestra attiva con la principale"
 
+msgid "Move focused window to next monitor"
+msgstr "Sposta la finestra attiva sull'altro monitor"
+
 msgid "Toggle floating"
 msgstr "Finestra flottante / affiancata"
 

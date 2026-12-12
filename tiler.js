@@ -1,4 +1,5 @@
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -6,7 +7,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const MAX_TILES = 3;
-const KEYS = ['swap-main', 'toggle-float', 'toggle-tiling',
+const KEYS = ['swap-main', 'toggle-float', 'toggle-tiling', 'move-to-monitor',
     'focus-left', 'focus-right', 'focus-up', 'focus-down'];
 const BUILTIN_MOVES = [
     ['toggle-tiled-left', 'left'],
@@ -80,7 +81,10 @@ function layout(a, n, g, minH = null, equalSplit = false, minW = null) {
 export class Tiler {
     constructor(settings) {
         this._settings = settings;
-        this._lists = new Map();      // Meta.Workspace -> Meta.Window[]
+        this._mutterSettings = new Gio.Settings({schema_id: 'org.gnome.mutter'});
+        // Map<Meta.Workspace | null, Map<number, Meta.Window[]>>
+        // wsKey === null represents a secondary monitor when workspaces-only-on-primary is true.
+        this._lists = new Map();
         this._floating = new Set();
         this._winIds = new Map();     // Meta.Window -> signal ids
         this._clones = new Map();     // Meta.Window -> Clutter.Clone
@@ -88,12 +92,14 @@ export class Tiler {
         this._origRects = new Map();  // Meta.Window -> initial {width, height} before tiling
         this._minH = new Map();       // Meta.Window -> observed min height
         this._minW = new Map();       // Meta.Window -> observed min width
-        this._verifyIds = new Map();  // Meta.Workspace -> source id
+        this._verifyIds = new Map();  // Map<Meta.Workspace | null, Map<number, sourceId>>
         this._sources = new Set();
         this._saveId = 0;
         this._workareaId = 0;
         this._emptyWsId = 0;
         this._workareaSig = this._getWorkareaSig();
+        this._nMonitors = global.display.get_n_monitors();
+        this._primaryMonitor = global.display.get_primary_monitor();
         this._swipeHooks = [];
         this._origGetNeighbor = null;
         this._origPrepareSwitch = null;
@@ -107,6 +113,8 @@ export class Tiler {
         this._updateBorderStyle();
 
         this._settingsId = settings.connect('changed', (s, key) => this._onSetting(key));
+        this._mutterWsOnlyPrimaryId = this._mutterSettings.connect(
+            'changed::workspaces-only-on-primary', () => this._rebuild());
         this._accentId = St.Settings.get().connect('notify::accent-color',
             () => this._updateBorderStyle());
         this._overviewIds = [
@@ -126,15 +134,25 @@ export class Tiler {
                 this._workareaId = this._timeout(WORKAREA_DEBOUNCE_MS, () => {
                     this._workareaId = 0;
                     const sig = this._getWorkareaSig();
-                    if (sig !== this._workareaSig) {
+                    const nMon = global.display.get_n_monitors();
+                    const prim = global.display.get_primary_monitor();
+                    const topologyChanged = nMon !== this._nMonitors || prim !== this._primaryMonitor;
+                    this._nMonitors = nMon;
+                    this._primaryMonitor = prim;
+                    if (sig !== this._workareaSig || topologyChanged) {
                         this._workareaSig = sig;
                         this._minH.clear();
                         this._minW.clear();
                     }
-                    this._retileAll(false);
+                    if (topologyChanged)
+                        this._rebuild();
+                    else
+                        this._retileAll(false);
                 });
             }),
             d.connect('grab-op-end', (_d, w, op) => this._onGrabOpEnd(w, op)),
+            d.connect('window-entered-monitor', (_d, monitor, w) =>
+                this._onWindowEnteredMonitor(monitor, w)),
         ];
         this._mapId = global.window_manager.connect('map',
             (_wm, actor) => this._onReady(actor.meta_window));
@@ -161,6 +179,7 @@ export class Tiler {
         for (const k of KEYS)
             Main.wm.removeKeybinding(k);
         this._settings.disconnect(this._settingsId);
+        this._mutterSettings.disconnect(this._mutterWsOnlyPrimaryId);
         St.Settings.get().disconnect(this._accentId);
         for (const id of this._overviewIds)
             Main.overview.disconnect(id);
@@ -189,11 +208,37 @@ export class Tiler {
         this._minH.clear();
         this._minW.clear();
         this._verifyIds.clear();
+        this._mutterSettings = null;
         this._settings = null;
     }
 
     get _enabled() {
         return this._settings.get_boolean('tiling-enabled');
+    }
+
+    _workspacesOnlyOnPrimary() {
+        return this._mutterSettings?.get_boolean('workspaces-only-on-primary') ?? true;
+    }
+
+    _isStickyMonitor(monitor) {
+        return this._workspacesOnlyOnPrimary() &&
+            monitor !== global.display.get_primary_monitor();
+    }
+
+    _bucketWs(ws, monitor) {
+        return this._isStickyMonitor(monitor) ? null : ws;
+    }
+
+    _isUserSticky(w) {
+        if (typeof w.is_always_on_all_workspaces === 'function')
+            return w.is_always_on_all_workspaces();
+        return w.is_on_all_workspaces() && !this._isStickyMonitor(w.get_monitor());
+    }
+
+    _isGrabbing() {
+        return global.display.get_grab_op
+            ? global.display.get_grab_op() !== Meta.GrabOp.NONE
+            : false;
     }
 
     _allWindows() {
@@ -217,12 +262,28 @@ export class Tiler {
         return 0;
     }
 
-    _cancelVerify(ws) {
-        const id = this._verifyIds.get(ws);
+    _cancelVerify(wsKey, monitor) {
+        const byMon = this._verifyIds.get(wsKey);
+        const id = byMon?.get(monitor);
         if (!id)
             return;
-        this._verifyIds.delete(ws);
+        byMon.delete(monitor);
+        if (!byMon.size)
+            this._verifyIds.delete(wsKey);
         this._clearTimeout(id);
+    }
+
+    _hasVerify(wsKey, monitor) {
+        return this._verifyIds.get(wsKey)?.has(monitor) ?? false;
+    }
+
+    _setVerify(wsKey, monitor, id) {
+        let byMon = this._verifyIds.get(wsKey);
+        if (!byMon) {
+            byMon = new Map();
+            this._verifyIds.set(wsKey, byMon);
+        }
+        byMon.set(monitor, id);
     }
 
     _getWorkareaSig() {
@@ -236,6 +297,24 @@ export class Tiler {
             parts.push(`${a.x},${a.y},${a.width}x${a.height}`);
         }
         return parts.join(';');
+    }
+
+    _workArea(wsKey, monitor) {
+        if (monitor < 0 || monitor >= global.display.get_n_monitors())
+            return null;
+        const ws = wsKey ?? global.workspace_manager.get_active_workspace() ??
+            global.workspace_manager.get_workspace_by_index(0);
+        return ws ? ws.get_work_area_for_monitor(monitor) : null;
+    }
+
+    _monitorAtPoint(x, y) {
+        const n = global.display.get_n_monitors();
+        for (let i = 0; i < n; i++) {
+            const g = global.display.get_monitor_geometry(i);
+            if (x >= g.x && x < g.x + g.width && y >= g.y && y < g.y + g.height)
+                return i;
+        }
+        return -1;
     }
 
     _loadState() {
@@ -256,8 +335,12 @@ export class Tiler {
         this._saveId = this._clearTimeout(this._saveId);
         if (!this._settings || (!this._enabled && !force))
             return;
+        const lists = [];
+        this._forEachBucket((wsKey, monitor, list) => {
+            lists.push([wsKey ? wsKey.index() : -1, monitor, list.map(w => w.get_id())]);
+        });
         const state = {
-            lists: [...this._lists].map(([ws, list]) => [ws.index(), list.map(w => w.get_id())]),
+            lists,
             floating: [...this._floating].map(w => w.get_id()),
             minH: [...this._minH].map(([w, h]) => [w.get_id(), h]),
             minW: [...this._minW].map(([w, width]) => [w.get_id(), width]),
@@ -273,6 +356,67 @@ export class Tiler {
             this._saveId = 0;
             this._saveState();
         });
+    }
+
+    // ---------- bucket helpers ----------
+
+    _getList(wsKey, monitor) {
+        return this._lists.get(wsKey)?.get(monitor) ?? null;
+    }
+
+    _list(wsKey, monitor) {
+        let byMon = this._lists.get(wsKey);
+        if (!byMon) {
+            byMon = new Map();
+            this._lists.set(wsKey, byMon);
+        }
+        let list = byMon.get(monitor);
+        if (!list) {
+            list = [];
+            byMon.set(monitor, list);
+        }
+        return list;
+    }
+
+    _forEachBucket(fn) {
+        for (const [wsKey, byMon] of this._lists) {
+            for (const [monitor, list] of byMon)
+                fn(wsKey, monitor, list);
+        }
+    }
+
+    _findBucket(w) {
+        for (const [wsKey, byMon] of this._lists) {
+            for (const [monitor, list] of byMon) {
+                if (list.includes(w))
+                    return {ws: wsKey, monitor};
+            }
+        }
+        return null;
+    }
+
+    _visible(list) {
+        return list.filter(w => !w.minimized);
+    }
+
+    _removeFromLists(w) {
+        this._targets.delete(w);
+        for (const [wsKey, byMon] of this._lists) {
+            for (const [monitor, list] of byMon) {
+                const i = list.indexOf(w);
+                if (i < 0)
+                    continue;
+                list.splice(i, 1);
+                if (!list.length) {
+                    this._cancelVerify(wsKey, monitor);
+                    byMon.delete(monitor);
+                    if (!byMon.size)
+                        this._lists.delete(wsKey);
+                }
+                return {ws: wsKey, monitor};
+            }
+        }
+        return null;
     }
 
     // ---------- window bookkeeping ----------
@@ -293,15 +437,18 @@ export class Tiler {
 
     _onReady(w) {
         if (DEBUG)
-            printerr(`[TileWindows:ready] title="${w.get_title()}" wmClass="${w.get_wm_class()}" type=${w.get_window_type()} or=${w.is_override_redirect()} trans=${!!w.get_transient_for()} skip=${w.is_skip_taskbar()} allws=${w.is_on_all_workspaces()} resize=${w.allows_resize()} max=${w.is_maximized()} rect=${w.get_frame_rect().width}x${w.get_frame_rect().height}`);
+            printerr(`[TileWindows:ready] title="${w.get_title()}" wmClass="${w.get_wm_class()}" mon=${w.get_monitor()} type=${w.get_window_type()} or=${w.is_override_redirect()} trans=${!!w.get_transient_for()} skip=${w.is_skip_taskbar()} allws=${w.is_on_all_workspaces()} userSticky=${this._isUserSticky(w)} resize=${w.allows_resize()} max=${w.is_maximized()} rect=${w.get_frame_rect().width}x${w.get_frame_rect().height}`);
         if (this._winIds.has(w) || !w.get_compositor_private() || this._isIgnored(w))
             return;
         this._track(w);
         if (this._enabled) {
-            if (this._isTileable(w))
-                this._insert(w, w.get_workspace(), {activate: true});
-            else if (!w.get_transient_for() && !w.is_skip_taskbar())
+            if (this._isTileable(w)) {
+                const mon = w.get_monitor();
+                const wsKey = this._bucketWs(w.get_workspace(), mon);
+                this._insert(w, wsKey, mon, {activate: true});
+            } else if (!w.get_transient_for() && !w.is_skip_taskbar()) {
                 this._center(w);
+            }
         }
         if (global.display.focus_window === w)
             this._updateFocus();
@@ -317,16 +464,24 @@ export class Tiler {
             w.connect('notify::fullscreen', () => {
                 if (w.is_fullscreen())
                     this._endAnimation(w);
-                this._retile(w.get_workspace(), !w.is_fullscreen());
+                const b = this._findBucket(w);
+                if (b)
+                    this._retile(b.ws, b.monitor, !w.is_fullscreen());
                 this._syncBorder();
             }),
             w.connect('notify::maximized-horizontally', () => {
-                if (!this._placing && !w.is_maximized())
-                    this._retile(w.get_workspace());
+                if (!this._placing && !w.is_maximized()) {
+                    const b = this._findBucket(w);
+                    if (b)
+                        this._retile(b.ws, b.monitor);
+                }
             }),
             w.connect('notify::maximized-vertically', () => {
-                if (!this._placing && !w.is_maximized())
-                    this._retile(w.get_workspace());
+                if (!this._placing && !w.is_maximized()) {
+                    const b = this._findBucket(w);
+                    if (b)
+                        this._retile(b.ws, b.monitor);
+                }
             }),
             w.connect('size-changed', () => this._onSizeChanged(w)),
         ]);
@@ -334,6 +489,7 @@ export class Tiler {
 
     _untrack(w) {
         const winWs = w.get_workspace();
+        const winMon = w.get_monitor();
         this._winIds.get(w)?.forEach(id => w.disconnect(id));
         this._winIds.delete(w);
         const wasFloating = this._floating.delete(w);
@@ -344,32 +500,48 @@ export class Tiler {
         this._endAnimation(w);
         if (this._focus === w)
             this._unfocus();
-        const ws = this._removeFromLists(w);
-        if (ws)
-            this._retile(ws);
-        if (ws || wasFloating)
+        const old = this._removeFromLists(w);
+        if (old)
+            this._retile(old.ws, old.monitor);
+        if (old || wasFloating)
             this._scheduleSave();
-        const closedWs = winWs ?? ws;
-        if (closedWs && closedWs === global.workspace_manager.get_active_workspace() &&
+        const closedOnSticky = old ? old.ws === null : this._isStickyMonitor(winMon);
+        const closedWs = old ? old.ws : winWs;
+        if (!closedOnSticky && closedWs &&
+            closedWs === global.workspace_manager.get_active_workspace() &&
             this._settings?.get_boolean('switch-on-empty-workspace'))
             this._scheduleEmptyWorkspaceSwitch(closedWs);
     }
 
     _hasWindows(ws, exclude = null) {
+        const wsOnlyPrimary = this._workspacesOnlyOnPrimary();
+        const primary = global.display.get_primary_monitor();
         return ws.list_windows().some(x =>
-            x !== exclude && !x.is_on_all_workspaces() && !x.minimized &&
-            !this._isIgnored(x) && this._winIds.has(x));
+            x !== exclude && !this._isUserSticky(x) &&
+            (!wsOnlyPrimary || x.get_monitor() === primary) &&
+            !x.minimized && !this._isIgnored(x) && this._winIds.has(x));
     }
 
     _getMainWindow(ws) {
+        const primary = global.display.get_primary_monitor();
         if (this._enabled) {
-            const tiled = this._visible(this._lists.get(ws) ?? []);
-            if (tiled.length > 0)
-                return tiled[0];
+            const primaryTiled = this._visible(this._getList(ws, primary) ?? []);
+            if (primaryTiled.length > 0)
+                return primaryTiled[0];
+            const byMon = this._lists.get(ws);
+            if (byMon) {
+                for (const list of byMon.values()) {
+                    const vis = this._visible(list);
+                    if (vis.length > 0)
+                        return vis[0];
+                }
+            }
         }
+        const wsOnlyPrimary = this._workspacesOnlyOnPrimary();
         const candidates = ws.list_windows().filter(x =>
-            !x.is_on_all_workspaces() && !x.minimized &&
-            !this._isIgnored(x) && this._winIds.has(x));
+            !this._isUserSticky(x) &&
+            (!wsOnlyPrimary || x.get_monitor() === primary) &&
+            !x.minimized && !this._isIgnored(x) && this._winIds.has(x));
         if (candidates.length === 0)
             return null;
         if (candidates.length === 1)
@@ -426,46 +598,20 @@ export class Tiler {
             !w.is_override_redirect() &&
             !w.get_transient_for() &&
             !w.is_skip_taskbar() &&
-            !w.is_on_all_workspaces() &&
+            !this._isUserSticky(w) &&
             (w.allows_resize() || w.is_maximized()) &&
             !this._floating.has(w);
     }
 
-    _list(ws) {
-        let list = this._lists.get(ws);
-        if (!list) {
-            list = [];
-            this._lists.set(ws, list);
-        }
-        return list;
-    }
-
-    _visible(list) {
-        return list.filter(w => !w.minimized);
-    }
-
-    _removeFromLists(w) {
-        this._targets.delete(w);
-        for (const [ws, list] of this._lists) {
-            const i = list.indexOf(w);
-            if (i < 0)
-                continue;
-            list.splice(i, 1);
-            if (!list.length) {
-                this._cancelVerify(ws);
-                this._lists.delete(ws);
-            }
-            return ws;
-        }
-        return null;
-    }
-
-    // moved = true: window arrived from another workspace -> becomes main,
-    // the last tile overflows. Otherwise a full workspace sends w itself away.
-    _insert(w, ws, {activate = false, moved = false} = {}) {
-        if (!ws)
+    // moved = true: window arrived from another workspace or monitor -> becomes main
+    // when the destination is full, and the last tile overflows.
+    // Otherwise a full bucket sends w itself away.
+    _insert(w, wsKey, monitor, {activate = false, moved = false} = {}) {
+        if (monitor < 0 || monitor >= global.display.get_n_monitors())
             return;
-        const list = this._list(ws);
+        if (!this._isStickyMonitor(monitor) && !wsKey)
+            return;
+        const list = this._list(wsKey, monitor);
         if (list.includes(w))
             return;
         if (!this._origRects.has(w) && !w.is_maximized() && !w.is_fullscreen()) {
@@ -477,70 +623,131 @@ export class Tiler {
             w.unmaximize();
         if (this._visible(list).length < MAX_TILES) {
             list.push(w);
-            this._retile(ws);
+            this._retile(wsKey, monitor);
         } else if (moved) {
             list.unshift(w);
             const last = this._visible(list).pop();
-            this._overflow(last, false);
-            this._retile(ws);
+            this._overflow(last, monitor, false);
+            this._retile(wsKey, monitor);
         } else {
-            this._overflow(w, activate);
+            this._overflow(w, monitor, activate);
         }
     }
 
-    _emptyWorkspace(exclude) {
+    _emptyWorkspace(exclude, monitor) {
         const wm = global.workspace_manager;
         const last = wm.get_workspace_by_index(wm.get_n_workspaces() - 1);
-        const empty = last !== exclude && !this._lists.get(last)?.length &&
-            last.list_windows().every(x => x.is_on_all_workspaces());
+        const hasOwnTiled = (this._getList(last, monitor)?.length ?? 0) > 0;
+        const hasOtherOnMon = last.list_windows().some(x =>
+            !this._isUserSticky(x) && x.get_monitor() === monitor);
+        const empty = last !== exclude && !hasOwnTiled && !hasOtherOnMon;
         return empty ? last : wm.append_new_workspace(false, global.get_current_time());
     }
 
-    _overflow(w, activate, target = null) {
-        const from = w.get_workspace();
-        target ??= this._emptyWorkspace(from);
+    _overflow(w, fromMonitor, activate, target = null) {
+        const isSticky = this._isStickyMonitor(fromMonitor);
+        const primary = global.display.get_primary_monitor();
+        let targetMon = fromMonitor;
+        let targetWs = target;
+
+        if (isSticky) {
+            targetMon = primary;
+            if (!targetWs) {
+                const active = global.workspace_manager.get_active_workspace();
+                if (active && this._visible(this._getList(active, primary) ?? []).length < MAX_TILES)
+                    targetWs = active;
+                else
+                    targetWs = this._emptyWorkspace(active, primary);
+            }
+        } else {
+            const fromWs = w.get_workspace();
+            targetWs ??= this._emptyWorkspace(fromWs, fromMonitor);
+        }
+
         this._removeFromLists(w);
         this._moving = true;
-        w.change_workspace(target);
-        this._moving = false;
-        this._list(target).push(w);
-        this._retile(target);
+        try {
+            if (w.get_monitor() !== targetMon)
+                w.move_to_monitor(targetMon);
+            if (w.get_workspace() !== targetWs)
+                w.change_workspace(targetWs);
+        } finally {
+            this._moving = false;
+        }
+        this._list(targetWs, targetMon).push(w);
+        this._retile(targetWs, targetMon);
         if (activate)
-            target.activate_with_focus(w, global.get_current_time());
-        return target;
+            targetWs.activate_with_focus(w, global.get_current_time());
+        return targetWs;
     }
 
     _onWorkspaceChanged(w) {
-        if (this._moving || !this._enabled ||
-            this._lists.get(w.get_workspace())?.includes(w))
+        if (this._moving || !this._enabled)
+            return;
+        const mon = w.get_monitor();
+        if (this._isStickyMonitor(mon))
+            return;
+        const ws = w.get_workspace();
+        if (this._getList(ws, mon)?.includes(w))
             return;
         const old = this._removeFromLists(w);
-        this._retile(old);
+        if (old)
+            this._retile(old.ws, old.monitor);
         if (this._isTileable(w))
-            this._insert(w, w.get_workspace(), {moved: true});
+            this._insert(w, ws, mon, {moved: true});
+        this._scheduleSave();
+    }
+
+    _onWindowEnteredMonitor(monitor, w) {
+        if (this._moving || this._placing || !this._enabled || !w || !this._winIds.has(w))
+            return;
+        if (this._isGrabbing())
+            return;
+        if (monitor < 0 || monitor >= global.display.get_n_monitors())
+            return;
+        const old = this._findBucket(w);
+        if (old && old.monitor === monitor)
+            return;
+        if (!this._isTileable(w))
+            return;
+        this._removeFromLists(w);
+        if (old && old.monitor < global.display.get_n_monitors())
+            this._retile(old.ws, old.monitor);
+        const wsKey = this._bucketWs(
+            w.get_workspace() ?? global.workspace_manager.get_active_workspace(),
+            monitor);
+        this._insert(w, wsKey, monitor, {moved: true});
         this._scheduleSave();
     }
 
     _onMinimized(w) {
         if (w.minimized)
             this._endAnimation(w);
-        const ws = w.get_workspace();
-        const list = this._lists.get(ws);
+        const b = this._findBucket(w);
+        if (!b)
+            return;
+        const list = this._getList(b.ws, b.monitor);
         if (!list?.includes(w))
             return;
         if (!w.minimized && this._visible(list).length > MAX_TILES)
-            this._overflow(w, true);
-        this._retile(ws);
+            this._overflow(w, b.monitor, true);
+        this._retile(b.ws, b.monitor);
         this._scheduleSave();
     }
 
     _rebuild() {
+        for (const byMon of this._verifyIds.values()) {
+            for (const id of byMon.values())
+                this._clearTimeout(id);
+        }
+        this._verifyIds.clear();
         this._lists.clear();
         if (!this._enabled)
             return;
         const saved = this._loadState();
         const tracked = this._allWindows().filter(w => this._winIds.has(w));
         const byId = new Map(tracked.map(w => [w.get_id(), w]));
+        const primary = global.display.get_primary_monitor();
 
         if (Array.isArray(saved?.floating)) {
             for (const id of saved.floating) {
@@ -570,38 +777,63 @@ export class Tiler {
             }
         }
 
+        // Key: `${wsIdx}:${monitor}`
         const savedLists = new Map();
         if (Array.isArray(saved?.lists)) {
             for (const entry of saved.lists) {
-                if (!Array.isArray(entry) || entry.length < 2 || !Array.isArray(entry[1]))
+                if (!Array.isArray(entry))
                     continue;
-                savedLists.set(entry[0], entry[1]);
+                if (entry.length >= 3 && Array.isArray(entry[2]))
+                    savedLists.set(`${entry[0]}:${entry[1]}`, entry[2]);
+                else if (entry.length === 2 && Array.isArray(entry[1]))
+                    savedLists.set(`${entry[0]}:${primary}`, entry[1]);
             }
         }
 
-        const byWs = new Map();
+        // Group tileable windows by bucket (wsKey, monitor)
+        const buckets = new Map(); // wsKey -> Map<monitor, Meta.Window[]>
         for (const w of tracked) {
             if (!this._isTileable(w))
                 continue;
-            const ws = w.get_workspace();
-            if (!ws)
+            const mon = w.get_monitor();
+            if (mon < 0 || mon >= global.display.get_n_monitors())
                 continue;
-            let arr = byWs.get(ws);
+            const wsKey = this._bucketWs(w.get_workspace(), mon);
+            if (!this._isStickyMonitor(mon) && !wsKey)
+                continue;
+            let byMon = buckets.get(wsKey);
+            if (!byMon) {
+                byMon = new Map();
+                buckets.set(wsKey, byMon);
+            }
+            let arr = byMon.get(mon);
             if (!arr) {
                 arr = [];
-                byWs.set(ws, arr);
+                byMon.set(mon, arr);
             }
             arr.push(w);
         }
 
-        let spill = null;
-        for (const [ws, windows] of [...byWs.entries()].sort(([a], [b]) => a.index() - b.index())) {
-            const wsSet = new Set(windows);
+        const entries = [];
+        for (const [wsKey, byMon] of buckets) {
+            for (const [mon, windows] of byMon)
+                entries.push([wsKey, mon, windows]);
+        }
+        entries.sort(([wsA, mA], [wsB, mB]) => {
+            const idxA = wsA ? wsA.index() : -1;
+            const idxB = wsB ? wsB.index() : -1;
+            return idxA !== idxB ? idxA - idxB : mA - mB;
+        });
+
+        const spills = new Map(); // targetMonitor -> Meta.Workspace
+        for (const [wsKey, mon, windows] of entries) {
+            const wsIdx = wsKey ? wsKey.index() : -1;
+            const winSet = new Set(windows);
             const ordered = [];
             const seen = new Set();
-            for (const id of savedLists.get(ws.index()) ?? []) {
+            for (const id of savedLists.get(`${wsIdx}:${mon}`) ?? []) {
                 const w = byId.get(id);
-                if (w && wsSet.has(w) && !seen.has(w)) {
+                if (w && winSet.has(w) && !seen.has(w)) {
                     ordered.push(w);
                     seen.add(w);
                 }
@@ -611,14 +843,17 @@ export class Tiler {
                     ordered.push(w);
             }
             for (const w of ordered) {
-                const list = this._list(ws);
+                const list = this._list(wsKey, mon);
                 if (this._visible(list).length < MAX_TILES || w.minimized) {
                     list.push(w);
                     continue;
                 }
-                if (spill && this._visible(this._list(spill)).length >= MAX_TILES)
+                const spillMon = this._isStickyMonitor(mon) ? primary : mon;
+                let spill = spills.get(spillMon) ?? null;
+                if (spill && this._visible(this._getList(spill, spillMon) ?? []).length >= MAX_TILES)
                     spill = null;
-                spill = this._overflow(w, false, spill);
+                spill = this._overflow(w, mon, false, spill);
+                spills.set(spillMon, spill);
             }
         }
         this._retileAll(false);
@@ -627,12 +862,13 @@ export class Tiler {
     // ---------- layout ----------
 
     _retileAll(animate = true) {
-        for (const ws of this._lists.keys())
-            this._retile(ws, animate);
+        this._forEachBucket((wsKey, monitor) => this._retile(wsKey, monitor, animate));
     }
 
-    _computeLayout(ws, list) {
-        const area = ws.get_work_area_for_monitor(list[0].get_monitor());
+    _computeLayout(wsKey, monitor, list) {
+        const area = this._workArea(wsKey, monitor);
+        if (!area)
+            return null;
         const g = this._settings.get_int('gap');
         const equalSplit = this._settings.get_boolean('equal-split');
         const minH = list.length === 3
@@ -648,61 +884,71 @@ export class Tiler {
         };
     }
 
-    _retile(ws, animate = true) {
-        if (!ws || !this._enabled)
+    _retile(wsKey, monitor, animate = true) {
+        if (!this._enabled || monitor < 0 || monitor >= global.display.get_n_monitors())
             return;
-        this._cancelVerify(ws);
-        const list = this._visible(this._lists.get(ws) ?? [])
+        if (!this._isStickyMonitor(monitor) && !wsKey)
+            return;
+        this._cancelVerify(wsKey, monitor);
+        const list = this._visible(this._getList(wsKey, monitor) ?? [])
             .filter(w => !w.is_fullscreen());
         if (!list.length)
             return;
-        const {rects, availW, availStackH} = this._computeLayout(ws, list);
+        const computed = this._computeLayout(wsKey, monitor, list);
+        if (!computed)
+            return;
+        const {rects, availW, availStackH} = computed;
         list.forEach((w, i) => {
             this._targets.set(w, rects[i]);
             this._place(w, rects[i], animate);
         });
-        this._verify(ws, list, rects, availW, availStackH, VERIFY_TRIES);
+        this._verify(wsKey, monitor, list, rects, availW, availStackH, VERIFY_TRIES);
         this._scheduleSave();
         this._debugDump('retile');
     }
 
     _onSizeChanged(w) {
         if (this._placing || !this._enabled || this._floating.has(w) ||
-            w.minimized || w.is_fullscreen() || w.is_maximized() ||
-            (global.display.get_grab_op ? global.display.get_grab_op() !== Meta.GrabOp.NONE : false))
+            w.minimized || w.is_fullscreen() || w.is_maximized() || this._isGrabbing())
             return;
-        const ws = w.get_workspace();
-        if (!ws || this._verifyIds.has(ws))
+        const b = this._findBucket(w);
+        if (!b || this._hasVerify(b.ws, b.monitor))
             return;
         const target = this._targets.get(w);
         if (!target)
             return;
         if (sameRect(w.get_frame_rect(), target))
             return;
-        const list = this._visible(this._lists.get(ws) ?? []).filter(x => !x.is_fullscreen());
+        const list = this._visible(this._getList(b.ws, b.monitor) ?? []).filter(x => !x.is_fullscreen());
         if (!list.includes(w))
             return;
-        const {rects, availW, availStackH} = this._computeLayout(ws, list);
+        const computed = this._computeLayout(b.ws, b.monitor, list);
+        if (!computed)
+            return;
+        const {rects, availW, availStackH} = computed;
         const idx = list.indexOf(w);
         this._place(w, rects[idx], false);
-        this._verify(ws, list, rects, availW, availStackH, 2);
+        this._verify(b.ws, b.monitor, list, rects, availW, availStackH, 2);
     }
 
     // Clients may ignore the first configure (e.g. while mapping) or resize
     // themselves later: re-apply until it sticks, adapt column split or right-stack
     // split if a window has a larger min-width/min-height, or float windows that cannot fit.
-    _verify(ws, list, rects, availW, availStackH, tries) {
-        this._cancelVerify(ws);
+    _verify(wsKey, monitor, list, rects, availW, availStackH, tries) {
+        this._cancelVerify(wsKey, monitor);
         const id = this._timeout(MINSIZE_CHECK_MS, () => {
-            this._verifyIds.delete(ws);
+            const byMon = this._verifyIds.get(wsKey);
+            byMon?.delete(monitor);
+            if (byMon && !byMon.size)
+                this._verifyIds.delete(wsKey);
             const bad = list.filter((w, i) => this._winIds.has(w) &&
-                this._lists.get(ws)?.includes(w) && !w.minimized &&
+                this._getList(wsKey, monitor)?.includes(w) && !w.minimized &&
                 !w.is_fullscreen() && !sameRect(w.get_frame_rect(), rects[i]));
             if (!bad.length)
                 return;
             if (tries > 1) {
                 bad.forEach(w => this._place(w, rects[list.indexOf(w)], false));
-                this._verify(ws, list, rects, availW, availStackH, tries - 1);
+                this._verify(wsKey, monitor, list, rects, availW, availStackH, tries - 1);
                 return;
             }
             let changed = false;
@@ -737,11 +983,11 @@ export class Tiler {
                 }
             }
             if (changed) {
-                this._retile(ws, false);
+                this._retile(wsKey, monitor, false);
                 this._scheduleSave();
             }
         });
-        this._verifyIds.set(ws, id);
+        this._setVerify(wsKey, monitor, id);
     }
 
     _place(w, r, animate) {
@@ -756,9 +1002,10 @@ export class Tiler {
         }
         const actor = w.get_compositor_private();
         const dur = this._settings.get_int('animation-duration');
+        const onActiveWs = this._isStickyMonitor(w.get_monitor()) ||
+            w.get_workspace() === global.workspace_manager.get_active_workspace();
         if (!wasMaximized && animate && dur > 0 && actor?.visible && !Main.overview.visible &&
-            w.get_workspace() === global.workspace_manager.get_active_workspace() &&
-            old.width > 0 && old.height > 0)
+            onActiveWs && old.width > 0 && old.height > 0)
             this._animate(w, actor, old, r, dur);
         else
             this._endAnimation(w);
@@ -1038,18 +1285,63 @@ export class Tiler {
             this._swapMain(w);
         else if (key === 'toggle-float')
             this._toggleFloat(w);
+        else if (key === 'move-to-monitor')
+            this._moveToNextMonitor(w);
         else
             this._focusDirection(w, key.slice(6));
     }
 
+    _moveToNextMonitor(w) {
+        const n = global.display.get_n_monitors();
+        if (n < 2)
+            return;
+        const curMon = w.get_monitor();
+        const targetMon = (curMon + 1) % n;
+        this._moveWindowToMonitor(w, targetMon);
+    }
+
+    _moveWindowToMonitor(w, targetMon) {
+        if (targetMon < 0 || targetMon >= global.display.get_n_monitors())
+            return;
+        if (!this._isTileable(w)) {
+            this._moving = true;
+            try {
+                w.move_to_monitor(targetMon);
+            } finally {
+                this._moving = false;
+            }
+            return;
+        }
+        const old = this._removeFromLists(w);
+        if (old)
+            this._retile(old.ws, old.monitor);
+        const activeWs = global.workspace_manager.get_active_workspace();
+        this._moving = true;
+        try {
+            if (w.get_monitor() !== targetMon)
+                w.move_to_monitor(targetMon);
+            if (!this._isStickyMonitor(targetMon) && activeWs && w.get_workspace() !== activeWs)
+                w.change_workspace(activeWs);
+        } finally {
+            this._moving = false;
+        }
+        const wsKey = this._bucketWs(w.get_workspace() ?? activeWs, targetMon);
+        this._insert(w, wsKey, targetMon, {activate: true, moved: true});
+        w.activate(global.get_current_time());
+        this._scheduleSave();
+    }
+
     _swapMain(w) {
-        const ws = w.get_workspace();
-        const list = this._lists.get(ws);
+        const b = this._findBucket(w);
+        if (!b)
+            return;
+        const list = this._getList(b.ws, b.monitor);
         const i = list?.indexOf(w) ?? -1;
         if (i < 0)
             return;
         let j = 0;
         if (i === 0) {
+            const ws = b.ws ?? global.workspace_manager.get_active_workspace();
             const other = global.display.get_tab_list(Meta.TabList.NORMAL, ws)
                 .find(x => x !== w && list.includes(x) && !x.minimized);
             if (!other)
@@ -1057,32 +1349,43 @@ export class Tiler {
             j = list.indexOf(other);
         }
         [list[i], list[j]] = [list[j], list[i]];
-        this._retile(ws);
+        this._retile(b.ws, b.monitor);
         this._scheduleSave();
     }
 
     _toggleFloat(w) {
         if (this._floating.delete(w)) {
-            if (this._isTileable(w))
-                this._insert(w, w.get_workspace(), {activate: true});
+            if (this._isTileable(w)) {
+                const mon = w.get_monitor();
+                const wsKey = this._bucketWs(w.get_workspace(), mon);
+                this._insert(w, wsKey, mon, {activate: true});
+            }
             this._scheduleSave();
             return;
         }
         if (!this._isTileable(w))
             return;
         this._floating.add(w);
-        const ws = this._removeFromLists(w);
+        const old = this._removeFromLists(w);
         this._restoreAndCenter(w);
-        this._retile(ws);
+        if (old)
+            this._retile(old.ws, old.monitor);
         this._scheduleSave();
     }
 
-    _neighbor(w, dir) {
+    _neighbor(w, dir, sameMonitor = false) {
         const f = w.get_frame_rect();
         const cx = f.x + f.width / 2, cy = f.y + f.height / 2;
+        const activeWs = global.workspace_manager.get_active_workspace();
+        const wMon = w.get_monitor();
         let best = null, bestScore = Infinity;
-        for (const o of w.get_workspace().list_windows()) {
+        for (const o of global.display.list_all_windows()) {
             if (o === w || o.minimized || !this._winIds.has(o))
+                continue;
+            const oMon = o.get_monitor();
+            if (sameMonitor && oMon !== wMon)
+                continue;
+            if (!this._isStickyMonitor(oMon) && o.get_workspace() !== activeWs)
                 continue;
             const r = o.get_frame_rect();
             const dx = r.x + r.width / 2 - cx, dy = r.y + r.height / 2 - cy;
@@ -1100,37 +1403,48 @@ export class Tiler {
     }
 
     _focusDirection(w, dir) {
-        this._neighbor(w, dir)?.activate(global.get_current_time());
+        this._neighbor(w, dir, false)?.activate(global.get_current_time());
     }
 
     _swapDirection(w, dir) {
-        const ws = w.get_workspace();
-        const list = this._lists.get(ws);
+        const b = this._findBucket(w);
+        if (!b)
+            return;
+        const list = this._getList(b.ws, b.monitor);
         const i = list?.indexOf(w) ?? -1;
         if (i < 0)
             return;
-        const other = this._neighbor(w, dir);
+        const other = this._neighbor(w, dir, true);
         const j = other ? list.indexOf(other) : -1;
         if (j < 0)
             return;
         [list[i], list[j]] = [list[j], list[i]];
-        this._retile(ws);
+        this._retile(b.ws, b.monitor);
         this._scheduleSave();
     }
 
     _onGrabOpEnd(w, op) {
-        const ws = w?.get_workspace();
-        if (!w || !ws || !this._enabled)
+        if (!w || !this._enabled)
             return;
         const isMove = op === Meta.GrabOp.MOVING ||
             op === Meta.GrabOp.MOVING_UNCONSTRAINED ||
             op === Meta.GrabOp.KEYBOARD_MOVING;
-        const list = this._lists.get(ws);
-        const i = list?.indexOf(w) ?? -1;
-        if (i < 0)
+        const old = this._findBucket(w);
+        if (!old)
             return;
+
         if (isMove) {
             const [px, py] = global.get_pointer();
+            const ptrMon = op !== Meta.GrabOp.KEYBOARD_MOVING ? this._monitorAtPoint(px, py) : -1;
+            const targetMon = ptrMon >= 0 ? ptrMon : w.get_monitor();
+            if (targetMon >= 0 && targetMon !== old.monitor) {
+                this._moveWindowToMonitor(w, targetMon);
+                return;
+            }
+            const list = this._getList(old.ws, old.monitor);
+            const i = list?.indexOf(w) ?? -1;
+            if (i < 0)
+                return;
             const f = w.get_frame_rect();
             const cx = f.x + f.width / 2, cy = f.y + f.height / 2;
             const contains = (r, x, y) =>
@@ -1146,20 +1460,20 @@ export class Tiler {
                 this._scheduleSave();
             }
         }
-        this._retile(ws);
+        this._retile(old.ws, old.monitor);
     }
 
     _debugDump(tag) {
         if (!DEBUG)
             return;
         const rows = [];
-        for (const [ws, list] of this._lists) {
-            const idx = ws.index();
+        this._forEachBucket((wsKey, monitor, list) => {
+            const wsTag = wsKey ? `ws${wsKey.index()}` : 'sticky';
             for (const w of list) {
                 const f = w.get_frame_rect();
-                rows.push(`ws${idx}:"${w.get_title()}"(${f.x},${f.y},${f.width}x${f.height},max=${w.is_maximized()})`);
+                rows.push(`${wsTag}@m${monitor}:"${w.get_title()}"(${f.x},${f.y},${f.width}x${f.height},max=${w.is_maximized()})`);
             }
-        }
+        });
         const b = this._border;
         printerr(`[TileWindows:${tag}] ${rows.join(' | ')} || border(vis=${b?.visible},pos=${b?.x},${b?.y},size=${b?.width}x${b?.height})`);
     }
